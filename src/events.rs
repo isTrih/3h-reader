@@ -35,17 +35,17 @@ impl InvalidationBatch {
         let mut incoming = Self::default();
         incoming.add_payload(payload);
         if incoming.clear_all || !incoming.bitables.is_empty() {
-            cache.samo.lock().await.clear();
+            cache.status_rows.lock().await.clear();
         }
         self.clear_all |= incoming.clear_all;
         self.bitables.extend(incoming.bitables);
         for (app, table) in incoming.tables {
             if cache
-                .samo
+                .status_rows
                 .lock()
                 .await
                 .keys()
-                .any(|(key, _, _)| key.app_token == app && key.table_id == table)
+                .any(|(key, _, _, _)| key.app_token == app && key.table_id == table)
             {
                 cache.invalidate_tables(&app, &[table]).await;
             } else {
@@ -198,15 +198,15 @@ mod tests {
     use crate::cache::CacheKey;
 
     #[tokio::test]
-    async fn samo_change_invalidates_before_quiet_window() {
+    async fn status_change_invalidates_before_quiet_window() {
         let cache = BitableCache::default();
         let key = CacheKey::new("base", "tblStatus");
         let other = CacheKey::new("base", "other");
-        cache.samo.lock().await.insert(
-            (key.clone(), "67".into(), "uid".into()),
+        cache.status_rows.lock().await.insert(
+            (key.clone(), "demo".into(), "67".into(), "uid".into()),
             (
                 std::time::Instant::now(),
-                crate::samo::Row {
+                crate::status::Row {
                     id: "rec1".into(),
                     queried: true,
                     confirmed: false,

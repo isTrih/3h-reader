@@ -48,12 +48,11 @@ pub async fn handle(
         .parse_json()
         .await
         .map_err(|_| ApiError::BadRequest("参数无效".into()))?;
-    if input.project != "SAMO"
-        || !input
-            .period
-            .parse::<u64>()
-            .is_ok_and(|id| id > 0 && id.to_string() == input.period)
-        || [&input.uid, &input.period]
+    if !input
+        .period
+        .parse::<u64>()
+        .is_ok_and(|id| id > 0 && id.to_string() == input.period)
+        || [&input.project, &input.uid, &input.period]
             .iter()
             .any(|v| v.is_empty() || v.len() > 160 || v.trim() != v.as_str())
     {
@@ -62,9 +61,14 @@ pub async fn handle(
     let app = &key.app_token;
     // The browser chooses the destination. Check the live Feishu schema before any
     // record access; a status-only cache hit never performs a remote read or write.
-    let cache_key = (key.clone(), input.period.clone(), input.uid.clone());
+    let cache_key = (
+        key.clone(),
+        input.project.clone(),
+        input.period.clone(),
+        input.uid.clone(),
+    );
     if input.action == Action::Status
-        && let Some((time, row)) = state.cache.samo.lock().await.get(&cache_key)
+        && let Some((time, row)) = state.cache.status_rows.lock().await.get(&cache_key)
         && time.elapsed() < Duration::from_secs(30)
     {
         return Ok(status_response(row));
@@ -83,12 +87,18 @@ pub async fn handle(
         .await
         .is_err()
     {
-        tracing::warn!("SAMO 事件订阅失败，使用短时缓存");
+        tracing::warn!("确认表事件订阅失败，使用短时缓存");
     }
     let lock = state.cache.key_lock(&key).await;
     let _guard = lock.lock().await;
     let barrier = state.cache.read_transaction().await;
-    let cached = state.cache.samo.lock().await.get(&cache_key).cloned();
+    let cached = state
+        .cache
+        .status_rows
+        .lock()
+        .await
+        .get(&cache_key)
+        .cloned();
     let mut row = match cached {
         Some((time, row))
             if input.action != Action::Confirm && time.elapsed() < Duration::from_secs(30) =>
@@ -98,10 +108,10 @@ pub async fn handle(
         _ => {
             let row = state
                 .reader
-                .find_samo(app, table, &input.period, &input.uid)
+                .find_status(app, table, &input.project, &input.period, &input.uid)
                 .await
                 .map_err(ApiError::Upstream)?;
-            let mut cache = state.cache.samo.lock().await;
+            let mut cache = state.cache.status_rows.lock().await;
             cache.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(30));
             if let Some(value) = &row {
                 cache.insert(cache_key.clone(), (Instant::now(), value.clone()));
@@ -114,7 +124,8 @@ pub async fn handle(
     drop(barrier);
     let mut changed = false;
     if input.action == Action::Query && row.is_none() {
-        let fields = json!({"期次":input.period,"项目":"SAMO","UID":input.uid,"已查询":"是"});
+        let fields =
+            json!({"期次":input.period,"项目":input.project,"UID":input.uid,"已查询":"是"});
         let id = state
             .reader
             .create_record(app, table, fields)
@@ -146,7 +157,7 @@ pub async fn handle(
     if let Some(fields) = patch {
         state
             .reader
-            .update_samo(app, table, &row.id, fields)
+            .update_status(app, table, &row.id, fields)
             .await
             .map_err(ApiError::Upstream)?;
         row.modified = None;
@@ -159,7 +170,7 @@ pub async fn handle(
             .await;
         state
             .cache
-            .samo
+            .status_rows
             .lock()
             .await
             .insert(cache_key, (Instant::now(), row.clone()));
@@ -185,6 +196,7 @@ mod tests {
         creates: AtomicUsize,
         updates: AtomicUsize,
         reads: AtomicUsize,
+        confirmations: std::sync::Mutex<std::collections::HashMap<String, bool>>,
     }
     #[async_trait]
     impl BitableReader for Fake {
@@ -197,10 +209,11 @@ mod tests {
         async fn read_all(&self, _: &str, _: &str) -> Result<serde_json::Value, String> {
             panic!("no full scans")
         }
-        async fn find_samo(
+        async fn find_status(
             &self,
             app: &str,
             table: &str,
+            project: &str,
             period: &str,
             uid: &str,
         ) -> Result<Option<Row>, String> {
@@ -210,12 +223,17 @@ mod tests {
             ));
             assert_eq!((period, uid), ("67", "00123"));
             self.reads.fetch_add(1, Ordering::SeqCst);
-            Ok((self.creates.load(Ordering::SeqCst) > 0).then(|| Row {
-                id: "rec1".into(),
-                queried: true,
-                confirmed: self.updates.load(Ordering::SeqCst) > 0,
-                modified: Some(123),
-            }))
+            Ok(self
+                .confirmations
+                .lock()
+                .unwrap()
+                .get(project)
+                .map(|&confirmed| Row {
+                    id: project.into(),
+                    queried: true,
+                    confirmed,
+                    modified: Some(123),
+                }))
         }
         async fn create_record(
             &self,
@@ -224,14 +242,22 @@ mod tests {
             fields: serde_json::Value,
         ) -> Result<String, String> {
             assert_eq!(table, "tblFirst");
+            let project = fields["项目"].as_str().unwrap();
             assert_eq!(
                 fields,
-                json!({"UID":"00123","期次":"67","项目":"SAMO","已查询":"是"})
+                json!({"UID":"00123","期次":"67","项目":project,"已查询":"是"})
             );
             self.creates.fetch_add(1, Ordering::SeqCst);
-            Ok("rec1".into())
+            assert!(
+                self.confirmations
+                    .lock()
+                    .unwrap()
+                    .insert(project.into(), false)
+                    .is_none()
+            );
+            Ok(project.into())
         }
-        async fn update_samo(
+        async fn update_status(
             &self,
             _: &str,
             table: &str,
@@ -239,7 +265,7 @@ mod tests {
             fields: serde_json::Value,
         ) -> Result<(), String> {
             assert_eq!(table, "tblFirst");
-            assert_eq!(id, "rec1");
+            *self.confirmations.lock().unwrap().get_mut(id).unwrap() = true;
             assert_eq!(fields, json!({"已确认":"是"}));
             self.updates.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -259,7 +285,7 @@ mod tests {
         )
         .with_public_write_app_tokens(HashSet::from(["base".into(), "second".into()]));
         let service = Service::new(create_router(Arc::new(state)));
-        let url = "http://localhost/public/bitable/base/samo/status?table=tblFirst";
+        let url = "http://localhost/public/bitable/base/status?table=tblFirst";
         let post = |action: &str, project: &str| {
             TestClient::post(url)
                 .json(&json!({"action":action,"项目":project,"期次":"67","UID":"00123"}))
@@ -272,7 +298,7 @@ mod tests {
             Some(StatusCode::FORBIDDEN)
         );
         assert_eq!(
-            post("query", "ROK").send(&service).await.status_code,
+            post("query", " ").send(&service).await.status_code,
             Some(StatusCode::BAD_REQUEST)
         );
         assert_eq!(
@@ -303,12 +329,11 @@ mod tests {
         cache.invalidate_tables("base", &["tblSecond".into()]).await;
         post("status", "SAMO").send(&service).await;
         assert_eq!(fake.reads.load(Ordering::SeqCst), 5);
-        let alternate = TestClient::post(
-            "http://localhost/public/bitable/second/samo/status?table=tblAlternative",
-        )
-        .json(&json!({"action":"status","项目":"SAMO","期次":"67","UID":"00123"}))
-        .send(&service)
-        .await;
+        let alternate =
+            TestClient::post("http://localhost/public/bitable/second/status?table=tblAlternative")
+                .json(&json!({"action":"status","项目":"SAMO","期次":"67","UID":"00123"}))
+                .send(&service)
+                .await;
         assert_eq!(alternate.status_code, Some(StatusCode::OK));
         assert_eq!(fake.reads.load(Ordering::SeqCst), 6);
         for action in ["query", "confirm"] {
@@ -320,6 +345,29 @@ mod tests {
         }
         assert_eq!(fake.reads.load(Ordering::SeqCst), 6);
         assert_eq!(fake.updates.load(Ordering::SeqCst), 1);
+        // Same Base, table, period and UID. A project must never inherit another row.
+        for project in ["ROK", "Pgame", "其他项目"] {
+            assert_eq!(
+                post("status", project).send(&service).await.status_code,
+                Some(StatusCode::BAD_REQUEST)
+            );
+            for (action, name, expected) in [
+                ("query", project, false),
+                ("status", "SAMO", true),
+                ("status", project, false),
+                ("confirm", project, true),
+                ("status", project, true),
+            ] {
+                let mut res = post(action, name).send(&service).await;
+                let data = res.take_json::<serde_json::Value>().await.unwrap();
+                assert_eq!(
+                    data["data"]["confirmed"], expected,
+                    "{name} {action}: {data}"
+                );
+            }
+        }
+        assert_eq!(fake.creates.load(Ordering::SeqCst), 4);
+        assert_eq!(fake.updates.load(Ordering::SeqCst), 4);
         let forged = TestClient::post("http://localhost/public/bitable/base?table=tblFirst")
             .json(&json!({"已确认":"是"}))
             .send(&service)

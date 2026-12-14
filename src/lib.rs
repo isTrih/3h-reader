@@ -5,7 +5,7 @@ pub mod error;
 pub mod events;
 mod fields;
 pub mod lark;
-mod samo;
+mod status;
 
 use std::{collections::HashSet, sync::Arc};
 
@@ -226,7 +226,7 @@ async fn insert_record(
     if scope == WriteScope::Public
         && (fields.get("已确认").is_some()
             || fields.get("已查询").is_some()
-            || (fields["项目"] == "SAMO"
+            || (fields.get("项目").is_some()
                 && fields.get("UID").is_some()
                 && fields.get("期次").is_some()))
         && state
@@ -322,9 +322,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .hoop(affix_state::inject(state))
         .push(Router::with_path("health").get(health))
         .push(
-            Router::with_path("public/bitable/{app_token}/samo/status")
+            Router::with_path("public/bitable/{app_token}/status")
                 .options(preflight)
-                .post(samo::handle),
+                .post(status::handle),
         )
         .push(
             Router::with_path("public/bitable/{app_token}")

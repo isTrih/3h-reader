@@ -129,10 +129,10 @@ cargo clippy --all-targets -- -D warnings
 
 发布 GitHub Release 后，GitHub Actions 会从该 Release tag 指向的 commit 构建 `linux/amd64`、`linux/arm64` 镜像，并使用仓库 Secret `DH_TOKEN` 推送到 Docker Hub 用户 `trihlp`。完整步骤见 [`docs/RELEASING.md`](docs/RELEASING.md)。
 
-## SAMO 查询与确认（v0.3.0）
+## 通用查询与确认
 
-浏览器免凭据调用 POST /public/bitable/{app_token}/samo/status?table={table_id}。请求示例为 `{"action":"query","期次":"67","项目":"SAMO","UID":"00123"}`。query 会按期次、项目和 UID 建立或读取记录，status 仅读取已有状态，confirm 仅将原记录的已确认改为“是”。UID 使用字符串。重复匹配会拒绝写入。
+浏览器免凭据调用 POST /public/bitable/{app_token}/status?table={table_id}。请求示例为 `{"action":"query","期次":"67","项目":"ROK","UID":"00123"}`。项目由调用方指定，是否提供确认入口由前端决定。缓存按多维表格、子表、项目、期次和 UID 隔离。query 会按期次、项目和 UID 建立或读取记录，status 仅读取已有状态，confirm 仅将原记录的已确认改为“是”。UID 使用字符串。重复匹配会拒绝写入。
 
-前端传入的 app_token 是飞书多维表格的唯一标识（Base ID），table_id 是其下的子表 ID。飞书 API 的访问凭证由服务端独立管理。请预建“期次”“项目”“UID”“已查询”“已确认”五个文本列，并为飞书应用开通读取、新增、更新和事件订阅权限。多维表格 ID 和子表 ID 直接取自请求地址。服务端沿用 PUBLIC_WRITE_APP_TOKENS 多维表格白名单，无需为 SAMO 设置环境变量。访问记录前校验表结构，仅允许上述五个可编辑文本列，可另有自动编号、创建和修改时间、创建和修改人等系统列。飞书应用需要列出字段的权限。通用匿名写入不能设置确认表中的状态。
+前端传入的 app_token 是飞书多维表格的唯一标识（Base ID），table_id 是其下的子表 ID。飞书 API 的访问凭证由服务端独立管理。请预建“期次”“项目”“UID”“已查询”“已确认”五个文本列，并为飞书应用开通读取、新增、更新和事件订阅权限。多维表格 ID 和子表 ID 直接取自请求地址。服务端沿用 PUBLIC_WRITE_APP_TOKENS 多维表格白名单，无需设置项目专用环境变量。访问记录前校验表结构，仅允许上述五个可编辑文本列，可另有自动编号、创建和修改时间、创建和修改人等系统列。飞书应用需要列出字段的权限。通用匿名写入不能设置确认表中的状态。
 
 此接口不验证操作人身份。知道 UID 和期次的人可以发起确认。建议在入口限流。服务收到表格变更事件后立即使状态缓存失效，另有 30 秒缓存期限。并发写入由单实例内的表锁串行处理。

@@ -8,16 +8,17 @@ pub trait BitableReader: Send + Sync {
     async fn is_status_table(&self, _app: &str, _table: &str) -> Result<bool, String> {
         Err("无法校验确认表结构".into())
     }
-    async fn find_samo(
+    async fn find_status(
         &self,
         _app: &str,
         _table: &str,
+        _project: &str,
         _period: &str,
         _uid: &str,
-    ) -> Result<Option<crate::samo::Row>, String> {
+    ) -> Result<Option<crate::status::Row>, String> {
         Err("查询未启用".into())
     }
-    async fn update_samo(
+    async fn update_status(
         &self,
         _app: &str,
         _table: &str,
@@ -81,17 +82,18 @@ impl BitableReader for OpenLarkReader {
                     .map(|field| (field.field_name.as_str(), field.field_type)),
             ))
     }
-    async fn find_samo(
+    async fn find_status(
         &self,
         app: &str,
         table: &str,
+        project: &str,
         period: &str,
         uid: &str,
-    ) -> Result<Option<crate::samo::Row>, String> {
+    ) -> Result<Option<crate::status::Row>, String> {
         use open_lark::docs::base::bitable::v1::app::table::record::{
             FilterCondition, FilterInfo, SearchRecordRequest,
         };
-        let identity = [("期次", period), ("项目", "SAMO"), ("UID", uid)];
+        let identity = [("期次", period), ("项目", project), ("UID", uid)];
         let filter = FilterInfo {
             conjunction: Some("and".into()),
             conditions: Some(
@@ -115,7 +117,7 @@ impl BitableReader for OpenLarkReader {
             .await
             .map_err(|e| e.to_string())?;
         if page.has_more || page.items.len() > 1 {
-            return Err("SAMO 匹配到重复记录".into());
+            return Err("确认表匹配到重复记录".into());
         }
         let Some(record) = page.items.pop() else {
             return Ok(None);
@@ -125,9 +127,9 @@ impl BitableReader for OpenLarkReader {
             .iter()
             .any(|(name, value)| fields[*name].as_str() != Some(*value))
         {
-            return Err("SAMO 记录标识不一致".into());
+            return Err("确认表记录标识不一致".into());
         }
-        Ok(Some(crate::samo::Row {
+        Ok(Some(crate::status::Row {
             id: record.record_id,
             queried: fields["已查询"] == "是",
             confirmed: fields["已确认"] == "是",
@@ -135,7 +137,7 @@ impl BitableReader for OpenLarkReader {
         }))
     }
 
-    async fn update_samo(
+    async fn update_status(
         &self,
         app: &str,
         table: &str,
