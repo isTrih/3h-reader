@@ -198,6 +198,12 @@ mod tests {
             if matches!(table, "tblSecond" | "tblLog") {
                 fields.insert("UID".into(), 2);
             }
+            if table == "tblFirst" {
+                fields.insert("已查询".into(), 3);
+                fields.insert("已确认".into(), 3);
+                fields.insert("备注".into(), 1);
+                fields.insert("计算结果".into(), 20);
+            }
             Ok(fields)
         }
         async fn read_all(&self, _: &str, _: &str) -> Result<serde_json::Value, String> {

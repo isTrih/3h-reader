@@ -162,6 +162,7 @@ mod tests {
             Ok(schema::LOG
                 .iter()
                 .map(|&(name, kind)| (name.to_owned(), kind))
+                .chain([("额外附件".to_owned(), 17)])
                 .collect())
         }
         async fn latest_log_time(

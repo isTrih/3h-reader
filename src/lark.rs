@@ -254,6 +254,12 @@ impl BitableReader for OpenLarkReader {
             .app_token(app.into())
             .table_id(table.into())
             .filter(filter)
+            .field_names(
+                crate::schema::STATUS
+                    .iter()
+                    .map(|(name, _)| (*name).to_owned())
+                    .collect(),
+            )
             .automatic_fields(true)
             .page_size(2)
             .execute()

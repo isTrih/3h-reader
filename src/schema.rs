@@ -5,6 +5,10 @@ const TEXT: i32 = 1;
 const NUMBER: i32 = 2;
 const SINGLE_SELECT: i32 = 3;
 const DATETIME: i32 = 5;
+
+fn accepts_single_select(name: &str) -> bool {
+    matches!(name, "项目" | "已查询" | "已确认")
+}
 pub const STATUS: &[(&str, i32)] = &[
     ("期次", TEXT),
     ("项目", TEXT),
@@ -39,7 +43,7 @@ pub async fn ensure(
     let compatible = |name: &str, expected: i32, actual: i32| {
         expected == actual
             || (expected == DATETIME && actual == NUMBER)
-            || (name == "项目" && actual == SINGLE_SELECT)
+            || (accepts_single_select(name) && actual == SINGLE_SELECT)
     };
     // 先检查全部同名列，类型冲突时不修改原表。
     for &(name, kind) in required {
@@ -48,7 +52,7 @@ pub async fn ensure(
         {
             let expected = if kind == DATETIME {
                 "日期或数字"
-            } else if name == "项目" {
+            } else if accepts_single_select(name) {
                 "文本或单选"
             } else {
                 "文本"
