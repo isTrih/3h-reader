@@ -14,6 +14,7 @@ pub const STATUS: &[(&str, i32)] = &[
 ];
 pub const LOG: &[(&str, i32)] = &[
     ("时间", DATETIME),
+    ("期次", TEXT),
     ("IP地址", TEXT),
     ("查询KEY", TEXT),
     ("项目", TEXT),

@@ -21,6 +21,14 @@ pub trait BitableReader: Send + Sync {
     ) -> Result<(), String> {
         Err("无法创建表字段".into())
     }
+    async fn latest_log_time(
+        &self,
+        _app: &str,
+        _table: &str,
+        _identity: &[(&str, &str)],
+    ) -> Result<Option<u64>, String> {
+        Err("日志查重未启用".into())
+    }
     async fn find_status(
         &self,
         _app: &str,
@@ -154,6 +162,69 @@ impl BitableReader for OpenLarkReader {
         }
         Ok(())
     }
+    async fn latest_log_time(
+        &self,
+        app: &str,
+        table: &str,
+        identity: &[(&str, &str)],
+    ) -> Result<Option<u64>, String> {
+        use open_lark::docs::base::bitable::v1::app::table::record::{
+            FilterCondition, FilterInfo, SearchRecordRequest, SortCondition,
+        };
+        let filter = FilterInfo {
+            conjunction: Some("and".into()),
+            conditions: Some(
+                identity
+                    .iter()
+                    .map(|&(name, value)| FilterCondition {
+                        field_name: name.into(),
+                        operator: "is".into(),
+                        value: Some(vec![value.into()]),
+                    })
+                    .collect(),
+            ),
+        };
+        let page = SearchRecordRequest::new(self.client.docs.config().clone())
+            .app_token(app.into())
+            .table_id(table.into())
+            .field_names(
+                crate::schema::LOG
+                    .iter()
+                    .map(|(name, _)| (*name).to_owned())
+                    .collect(),
+            )
+            .filter(filter)
+            .sort(vec![SortCondition {
+                field_name: Some("时间".into()),
+                desc: Some(true),
+            }])
+            .page_size(1)
+            .execute()
+            .await
+            .map_err(|error| error.to_string())?;
+        let Some(record) = page.items.first() else {
+            return Ok(None);
+        };
+        let fields = flatten_field_value(&record.fields);
+        if !identity
+            .iter()
+            .all(|&(name, value)| fields[name].as_str() == Some(value))
+        {
+            return Err("查询日志匹配字段不一致".into());
+        }
+        let time = &fields["时间"];
+        let timestamp = time
+            .as_u64()
+            .or_else(|| time.as_str()?.parse().ok())
+            .or_else(|| {
+                time.as_f64()
+                    .filter(|n| *n >= 0.0 && n.fract() == 0.0)
+                    .map(|n| n as u64)
+            })
+            .ok_or("查询日志缺少有效时间戳")?;
+        Ok(Some(timestamp))
+    }
+
     async fn find_status(
         &self,
         app: &str,

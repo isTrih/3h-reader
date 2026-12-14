@@ -22,6 +22,7 @@ use error::ApiError;
 use lark::BitableReader;
 
 pub struct AppState {
+    recent_logs: query_log::RecentLogs,
     trusted_proxy_ips: HashSet<std::net::IpAddr>,
     public_write_app_tokens: HashSet<String>,
     write_token: Option<String>,
@@ -78,6 +79,7 @@ impl AppState {
         reader: Arc<dyn BitableReader>,
     ) -> Self {
         Self {
+            recent_logs: Default::default(),
             trusted_proxy_ips: HashSet::new(),
             write_token: None,
             public_write_app_tokens: HashSet::new(),
@@ -232,7 +234,6 @@ async fn write_public_bitable(
 
 #[derive(PartialEq)]
 enum WriteScope {
-    QueryLog,
     Authenticated,
     Public,
 }
@@ -246,19 +247,14 @@ async fn insert_record(
     let state = depot
         .get_typed::<Arc<AppState>>()
         .map_err(|_| ApiError::internal("服务状态不可用"))?;
-    if scope != WriteScope::Authenticated && !state.public_write_app_tokens.contains(&key.app_token)
-    {
+    if scope == WriteScope::Public && !state.public_write_app_tokens.contains(&key.app_token) {
         return Err(ApiError::Forbidden);
     }
-    let fields = if scope == WriteScope::QueryLog {
-        query_log::fields(req, &state.trusted_proxy_ips).await?
-    } else {
-        fields::expand(
-            req.parse_json()
-                .await
-                .map_err(|_| ApiError::BadRequest("请提交 JSON 对象".into()))?,
-        )?
-    };
+    let fields = fields::expand(
+        req.parse_json()
+            .await
+            .map_err(|_| ApiError::BadRequest("请提交 JSON 对象".into()))?,
+    )?;
     // Only the connection-aware route may supply a public query log's source IP.
     if scope == WriteScope::Public
         && fields.get("查询KEY").is_some()
@@ -268,9 +264,6 @@ async fn insert_record(
     }
     let lock = state.cache.key_lock(&key).await;
     let _guard = lock.lock().await;
-    if scope == WriteScope::QueryLog {
-        schema::ensure(state, &key, schema::LOG).await?;
-    }
     // Anonymous inserts must not bypass the scoped confirmation transition.
     if scope == WriteScope::Public
         && (fields.get("已确认").is_some()
