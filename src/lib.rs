@@ -21,7 +21,6 @@ use lark::BitableReader;
 
 pub struct AppState {
     public_write_app_tokens: HashSet<String>,
-    status_target: Option<CacheKey>,
     write_token: Option<String>,
     pub auth_token: String,
     pub noencrypt_auth_token: String,
@@ -32,20 +31,6 @@ pub struct AppState {
 
 impl AppState {
     pub fn with_public_write_app_tokens(mut self, tokens: HashSet<String>) -> Self {
-        let selected = std::env::var("SAMO_APP_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty());
-        let approved = match selected {
-            Some(app) => tokens.get(&app),
-            None if tokens.len() == 1 => tokens.iter().next(),
-            _ => None,
-        };
-        let table = std::env::var("SAMO_STATUS_TABLE_ID")
-            .ok()
-            .filter(|s| valid_id(s));
-        self.status_target = approved
-            .zip(table)
-            .map(|(app, table)| CacheKey::new(app, table));
         self.public_write_app_tokens = tokens;
         self
     }
@@ -63,7 +48,6 @@ impl AppState {
         reader: Arc<dyn BitableReader>,
     ) -> Self {
         Self {
-            status_target: None,
             write_token: None,
             public_write_app_tokens: HashSet::new(),
             auth_token,
@@ -230,10 +214,7 @@ async fn insert_record(
     let state = depot
         .get_typed::<Arc<AppState>>()
         .map_err(|_| ApiError::internal("服务状态不可用"))?;
-    if scope == WriteScope::Public
-        && (state.status_target.as_ref() == Some(&key)
-            || !state.public_write_app_tokens.contains(&key.app_token))
-    {
+    if scope == WriteScope::Public && !state.public_write_app_tokens.contains(&key.app_token) {
         return Err(ApiError::Forbidden);
     }
     let fields = fields::expand(
@@ -241,6 +222,21 @@ async fn insert_record(
             .await
             .map_err(|_| ApiError::BadRequest("请提交 JSON 对象".into()))?,
     )?;
+    // Anonymous inserts must not bypass the scoped confirmation transition.
+    if scope == WriteScope::Public
+        && (fields.get("已确认").is_some()
+            || fields.get("已查询").is_some()
+            || (fields["项目"] == "SAMO"
+                && fields.get("UID").is_some()
+                && fields.get("期次").is_some()))
+        && state
+            .reader
+            .is_status_table(&key.app_token, &key.table_id)
+            .await
+            .map_err(ApiError::Upstream)?
+    {
+        return Err(ApiError::Forbidden);
+    }
     let lock = state.cache.key_lock(&key).await;
     let _guard = lock.lock().await;
     let record_id = state

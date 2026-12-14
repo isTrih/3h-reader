@@ -5,6 +5,9 @@ use open_lark::Client;
 
 #[async_trait]
 pub trait BitableReader: Send + Sync {
+    async fn is_status_table(&self, _app: &str, _table: &str) -> Result<bool, String> {
+        Err("无法校验确认表结构".into())
+    }
     async fn find_samo(
         &self,
         _app: &str,
@@ -46,8 +49,38 @@ impl OpenLarkReader {
     }
 }
 
+// A dedicated confirmation table has exactly five editable text fields.
+// Automatically maintained fields such as the primary serial number are allowed.
+fn status_schema<'a>(fields: impl Iterator<Item = (&'a str, i32)>) -> bool {
+    let mut required = std::collections::HashSet::from(["期次", "项目", "UID", "已查询", "已确认"]);
+    for (name, kind) in fields {
+        match kind {
+            1 if required.remove(name) => {}
+            1001..=1005 => {}
+            _ => return false,
+        }
+    }
+    required.is_empty()
+}
+
 #[async_trait]
 impl BitableReader for OpenLarkReader {
+    async fn is_status_table(&self, app: &str, table: &str) -> Result<bool, String> {
+        use open_lark::docs::base::bitable::v1::app::table::field::ListFieldRequest;
+        let page = ListFieldRequest::new(self.client.docs.config().clone())
+            .app_token(app.into())
+            .table_id(table.into())
+            .page_size(100)
+            .execute()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(!page.has_more
+            && status_schema(
+                page.items
+                    .iter()
+                    .map(|field| (field.field_name.as_str(), field.field_type)),
+            ))
+    }
     async fn find_samo(
         &self,
         app: &str,
@@ -239,6 +272,27 @@ fn flatten_field_value(value: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dedicated_status_table_only() {
+        let fields = [
+            ("编号", 1005),
+            ("期次", 1),
+            ("项目", 1),
+            ("UID", 1),
+            ("已查询", 1),
+            ("已确认", 1),
+        ];
+        assert!(status_schema(fields.into_iter()));
+        assert!(status_schema(
+            fields.into_iter().chain([("修改时间", 1002)])
+        ));
+        assert!(!status_schema(fields.into_iter().take(5)));
+        assert!(!status_schema(fields.into_iter().chain([("金额", 2)])));
+        assert!(!status_schema(
+            [("项目", 1), ("IP地址", 1), ("查询KEY", 1)].into_iter()
+        ));
+    }
 
     #[test]
     fn restores_nested_fields_after_unwrapping_feishu_text() {

@@ -40,9 +40,7 @@ pub async fn handle(
         .get_typed::<Arc<AppState>>()
         .map_err(|_| ApiError::internal("服务状态不可用"))?;
     let key = table_key(req)?;
-    if state.status_target.as_ref() != Some(&key)
-        || !state.public_write_app_tokens.contains(&key.app_token)
-    {
+    if !state.public_write_app_tokens.contains(&key.app_token) {
         return Err(ApiError::Forbidden);
     }
     let table = key.table_id.as_str();
@@ -62,6 +60,23 @@ pub async fn handle(
         return Err(ApiError::BadRequest("项目、期次或 UID 无效".into()));
     }
     let app = &key.app_token;
+    // The browser chooses the destination. Check the live Feishu schema before any
+    // record access; a status-only cache hit never performs a remote read or write.
+    let cache_key = (key.clone(), input.period.clone(), input.uid.clone());
+    if input.action == Action::Status
+        && let Some((time, row)) = state.cache.samo.lock().await.get(&cache_key)
+        && time.elapsed() < Duration::from_secs(30)
+    {
+        return Ok(status_response(row));
+    }
+    if !state
+        .reader
+        .is_status_table(app, table)
+        .await
+        .map_err(ApiError::Upstream)?
+    {
+        return Err(ApiError::Forbidden);
+    }
     if state
         .cache
         .ensure_subscription(app, table, || state.reader.ensure_bitable_subscription(app))
@@ -72,7 +87,6 @@ pub async fn handle(
     }
     let lock = state.cache.key_lock(&key).await;
     let _guard = lock.lock().await;
-    let cache_key = (key.clone(), input.period.clone(), input.uid.clone());
     let barrier = state.cache.read_transaction().await;
     let cached = state.cache.samo.lock().await.get(&cache_key).cloned();
     let mut row = match cached {
@@ -150,9 +164,13 @@ pub async fn handle(
             .await
             .insert(cache_key, (Instant::now(), row.clone()));
     }
-    Ok(Json(DataResponse {
+    Ok(status_response(&row))
+}
+
+fn status_response(row: &Row) -> Json<DataResponse> {
+    Json(DataResponse {
         data: json!({"queried":row.queried,"confirmed":row.confirmed,"modified":row.modified}),
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -170,6 +188,12 @@ mod tests {
     }
     #[async_trait]
     impl BitableReader for Fake {
+        async fn is_status_table(&self, app: &str, table: &str) -> Result<bool, String> {
+            Ok(matches!(
+                (app, table),
+                ("base", "tblFirst") | ("second", "tblAlternative")
+            ))
+        }
         async fn read_all(&self, _: &str, _: &str) -> Result<serde_json::Value, String> {
             panic!("no full scans")
         }
@@ -180,8 +204,11 @@ mod tests {
             period: &str,
             uid: &str,
         ) -> Result<Option<Row>, String> {
-            assert_eq!(table, "tblFirst");
-            assert_eq!((app, period, uid), ("base", "67", "00123"));
+            assert!(matches!(
+                (app, table),
+                ("base", "tblFirst") | ("second", "tblAlternative")
+            ));
+            assert_eq!((period, uid), ("67", "00123"));
             self.reads.fetch_add(1, Ordering::SeqCst);
             Ok((self.creates.load(Ordering::SeqCst) > 0).then(|| Row {
                 id: "rec1".into(),
@@ -223,15 +250,14 @@ mod tests {
     async fn query_and_confirm_are_idempotent_and_scoped() {
         let fake = Arc::new(Fake::default());
         let cache = Arc::new(BitableCache::default());
-        let mut state = AppState::new(
+        let state = AppState::new(
             "read".into(),
             "plain".into(),
             "secret",
             cache.clone(),
             fake.clone(),
         )
-        .with_public_write_app_tokens(HashSet::from(["base".into()]));
-        state.status_target = Some(CacheKey::new("base", "tblFirst"));
+        .with_public_write_app_tokens(HashSet::from(["base".into(), "second".into()]));
         let service = Service::new(create_router(Arc::new(state)));
         let url = "http://localhost/public/bitable/base/samo/status?table=tblFirst";
         let post = |action: &str, project: &str| {
@@ -277,6 +303,23 @@ mod tests {
         cache.invalidate_tables("base", &["tblSecond".into()]).await;
         post("status", "SAMO").send(&service).await;
         assert_eq!(fake.reads.load(Ordering::SeqCst), 5);
+        let alternate = TestClient::post(
+            "http://localhost/public/bitable/second/samo/status?table=tblAlternative",
+        )
+        .json(&json!({"action":"status","项目":"SAMO","期次":"67","UID":"00123"}))
+        .send(&service)
+        .await;
+        assert_eq!(alternate.status_code, Some(StatusCode::OK));
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 6);
+        for action in ["query", "confirm"] {
+            let other = TestClient::post(url.replace("tblFirst", "tblLog"))
+                .json(&json!({"action":action,"项目":"SAMO","期次":"67","UID":"00123"}))
+                .send(&service)
+                .await;
+            assert_eq!(other.status_code, Some(StatusCode::FORBIDDEN));
+        }
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 6);
+        assert_eq!(fake.updates.load(Ordering::SeqCst), 1);
         let forged = TestClient::post("http://localhost/public/bitable/base?table=tblFirst")
             .json(&json!({"已确认":"是"}))
             .send(&service)
