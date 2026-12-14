@@ -64,23 +64,49 @@ fn status_schema<'a>(fields: impl Iterator<Item = (&'a str, i32)>) -> bool {
     required.is_empty()
 }
 
+// OpenLark 0.20 的 Field 强制要求 is_hidden，飞书列出字段时可能省略它。
+#[derive(Debug, serde::Deserialize)]
+struct StatusFieldPage {
+    has_more: bool,
+    items: Vec<StatusField>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct StatusField {
+    field_name: String,
+    #[serde(rename = "type")]
+    field_type: i32,
+}
+
+impl open_lark::prelude::ApiResponseTrait for StatusFieldPage {}
+
+impl StatusFieldPage {
+    fn matches_schema(&self) -> bool {
+        !self.has_more
+            && status_schema(
+                self.items
+                    .iter()
+                    .map(|field| (field.field_name.as_str(), field.field_type)),
+            )
+    }
+}
+
 #[async_trait]
 impl BitableReader for OpenLarkReader {
     async fn is_status_table(&self, app: &str, table: &str) -> Result<bool, String> {
-        use open_lark::docs::base::bitable::v1::app::table::field::ListFieldRequest;
-        let page = ListFieldRequest::new(self.client.docs.config().clone())
-            .app_token(app.into())
-            .table_id(table.into())
-            .page_size(100)
-            .execute()
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(!page.has_more
-            && status_schema(
-                page.items
-                    .iter()
-                    .map(|field| (field.field_name.as_str(), field.field_type)),
-            ))
+        use open_lark::{docs::common::BitableApiV1, prelude::Transport};
+        let request = BitableApiV1::FieldList(app.into(), table.into())
+            .to_request::<StatusFieldPage>()
+            .query("page_size", "100");
+        Transport::<StatusFieldPage>::request_typed(
+            request,
+            self.client.docs.config(),
+            None,
+            "校验确认表字段",
+        )
+        .await
+        .map(|page| page.matches_schema())
+        .map_err(|e| e.to_string())
     }
     async fn find_status(
         &self,
@@ -274,6 +300,29 @@ fn flatten_field_value(value: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_fields_tolerate_omitted_visibility_but_require_complete_schema() {
+        use serde_json::json;
+        let mut data = json!({"has_more":false,"items":[
+            {"field_name":"期次","type":1,"field_id":"fld1","is_primary":true},
+            {"field_name":"项目","type":1,"is_hidden":false},
+            {"field_name":"UID","type":1,"is_hidden":null},
+            {"field_name":"已查询","type":1},
+            {"field_name":"已确认","type":1}
+        ]});
+        let parse = |value| serde_json::from_value::<StatusFieldPage>(value);
+        assert!(parse(data.clone()).unwrap().matches_schema());
+        data["has_more"] = json!(true);
+        assert!(!parse(data.clone()).unwrap().matches_schema());
+        data["has_more"] = json!(false);
+        data["items"][0]["type"] = json!(2);
+        assert!(!parse(data.clone()).unwrap().matches_schema());
+        for invalid in [json!({"type":1}), json!({"field_name":"期次"})] {
+            data["items"][0] = invalid;
+            assert!(parse(data.clone()).is_err());
+        }
+    }
 
     #[test]
     fn dedicated_status_table_only() {
