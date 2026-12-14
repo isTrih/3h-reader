@@ -5,6 +5,7 @@ use open_lark::Client;
 
 #[async_trait]
 pub trait BitableReader: Send + Sync {
+    async fn internet_readable(&self, app_token: &str) -> Result<bool, String>;
     async fn create_record(
         &self,
         app_token: &str,
@@ -30,6 +31,23 @@ impl OpenLarkReader {
 
 #[async_trait]
 impl BitableReader for OpenLarkReader {
+    async fn internet_readable(&self, app_token: &str) -> Result<bool, String> {
+        use open_lark::docs::ccm::drive::v1::permission::public::GetPublicPermissionRequest;
+        let permission = GetPublicPermissionRequest::new(
+            self.client.docs.config().clone(),
+            app_token,
+            "bitable",
+        )
+        .execute()
+        .await
+        .map_err(|err| err.to_string())?
+        .permission_public;
+        classify_link(
+            permission.external_access,
+            permission.link_share_entity.as_deref(),
+        )
+    }
+
     async fn create_record(
         &self,
         app_token: &str,
@@ -83,6 +101,14 @@ impl BitableReader for OpenLarkReader {
             Err(error) => return Err(error.to_string()),
         }
         Ok(())
+    }
+}
+
+fn classify_link(external: Option<bool>, link: Option<&str>) -> Result<bool, String> {
+    match link {
+        Some("anyone_readable" | "anyone_editable") if external == Some(true) => Ok(true),
+        Some("closed" | "tenant_readable" | "tenant_editable") => Ok(false),
+        _ => Err("无法确定飞书文档的互联网访问权限".into()),
     }
 }
 
@@ -149,6 +175,20 @@ fn flatten_field_value(value: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requires_explicit_public_access() {
+        for link in ["anyone_readable", "anyone_editable"] {
+            assert!(classify_link(Some(true), Some(link)).unwrap());
+            assert!(classify_link(Some(false), Some(link)).is_err());
+            assert!(classify_link(None, Some(link)).is_err());
+        }
+        for link in ["tenant_readable", "tenant_editable", "closed"] {
+            assert!(!classify_link(Some(true), Some(link)).unwrap());
+        }
+        assert!(classify_link(Some(true), None).is_err());
+        assert!(classify_link(Some(true), Some("unknown")).is_err());
+    }
 
     #[test]
     fn restores_nested_fields_after_unwrapping_feishu_text() {

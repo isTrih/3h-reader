@@ -1,7 +1,10 @@
+use crate::cache::CacheKey;
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {
+    pub public_write_tables: HashSet<CacheKey>,
     pub write_token: Option<String>,
     pub auth_token: String,
     pub noencrypt_auth_token: String,
@@ -17,6 +20,9 @@ impl AppConfig {
         dotenvy::dotenv().ok();
 
         let config = Self {
+            public_write_tables: parse_public_tables(
+                &std::env::var("PUBLIC_WRITE_TABLES").unwrap_or_default(),
+            )?,
             write_token: std::env::var("writeToken")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
@@ -51,6 +57,36 @@ impl AppConfig {
         }
 
         Ok(config)
+    }
+}
+
+fn parse_public_tables(raw: &str) -> Result<HashSet<CacheKey>> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|item| {
+            let (app, table) = item
+                .split_once(':')
+                .context("PUBLIC_WRITE_TABLES 格式应为 app_token:table_id")?;
+            if !crate::valid_id(app) || !crate::valid_id(table) {
+                bail!("PUBLIC_WRITE_TABLES 中的表标识无效");
+            }
+            Ok(CacheKey::new(app, table))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn public_tables_are_exact_pairs() {
+        assert!(parse_public_tables("").unwrap().is_empty());
+        assert!(parse_public_tables("base:*").is_err());
+        assert!(parse_public_tables(":tbl").is_err());
+        let pairs = parse_public_tables("a:t1, b:t2").unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert!(!pairs.contains(&CacheKey::new("a", "t2")));
     }
 }
 

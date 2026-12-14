@@ -40,7 +40,8 @@ async fn main() -> Result<()> {
             cache.clone(),
             reader,
         )
-        .with_write_token(config.write_token),
+        .with_write_token(config.write_token)
+        .with_public_write_tables(config.public_write_tables),
     );
 
     spawn_event_tasks(ws_config, cache);

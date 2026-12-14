@@ -61,10 +61,32 @@ curl "http://127.0.0.1:8080/bitable/US52wnvfniIRC0kAiyVcaltLnrh?table=tblQH0TVkK
 
 服务允许任意域名、方法和请求头跨域，但读取接口始终校验认证头。不要在不可信的浏览器前端代码中暴露 `authToken` 或 `encryptToken`。
 
+## 两种写入接口
+
+| 接口 | 飞书链接分享范围 | 服务端配置 |
+| --- | --- | --- |
+| `POST /bitable/{app_token}?table={table_id}` | 关闭链接分享或仅组织内可读、可编辑 | 请求携带 `writeToken` |
+| `POST /public/bitable/{app_token}?table={table_id}` | 允许外部访问且互联网获得链接的人可读或可编辑 | 子表列入 `PUBLIC_WRITE_TABLES`，请求无需令牌 |
+
+两个接口都只新增记录。每次写入前通过飞书[获取云文档权限设置](https://open.feishu.cn/document/server-docs/docs/permission/permission-public/get)查询整份多维表格的链接分享范围，应用需要能调用该接口。分享范围不匹配或匿名目标未列入名单返回 403，查询失败或状态不明返回 502，均不写入。GET 仍需读取令牌。
+
+匿名写入默认关闭。将接收公开投稿的子表逐一加入服务端配置并重启，例如：
+
+```dotenv
+PUBLIC_WRITE_TABLES=APP_TOKEN:TABLE_ID,SECOND_APP_TOKEN:SECOND_TABLE_ID
+```
+
+任何知道该地址的人均可提交记录，建议使用专用收集表并在网关限流。服务不会更改飞书分享设置。仅配置公开写入时可以留空 `writeToken`。
+
+```bash
+curl 'http://127.0.0.1:8080/public/bitable/APP_TOKEN?table=TABLE_ID' \
+  -H 'Content-Type: application/json' -d '{"标题":"活动","数量":3}'
+```
+
 ## 新增记录与字典反查
 
 1. 给飞书应用“氕氘氚助手”开通新增记录的 API 权限，并授予目标多维表格编辑权限。仅读取时可保留阅读权限。
-2. 在服务端设置独立的 `writeToken`（至少 16 个字符，不能与两个读取令牌相同）并重启。未设置或留空时关闭写入。通过 HTTPS 调用部署的服务。
+2. 私有表在服务端设置独立的 `writeToken`（至少 16 个字符，不能与两个读取令牌相同）并重启。未设置或留空时关闭私有写入。通过 HTTPS 调用部署的服务。
 3. 在飞书中预建列。下例的 `标题`、`<dict>a`、`标签` 为文本列，`数量`、`<dict><统计>点赞` 为数字列。服务不会自动改表结构。
 4. 每次 POST 提交一个非空 JSON 对象，成功返回 `{"data":{"record_id":"rec..."}}`。重复提交会新增多条记录。
 
