@@ -131,8 +131,8 @@ cargo clippy --all-targets -- -D warnings
 
 ## SAMO 查询与确认（v0.3.0）
 
-浏览器免凭据调用 POST /public/samo/status。请求示例为 `{"action":"query","期次":"67","项目":"SAMO","UID":"00123"}`。query 会按期次、项目和 UID 建立或读取记录，status 仅读取已有状态，confirm 仅将原记录的已确认改为“是”。UID 使用字符串。重复匹配会拒绝写入。
+浏览器免凭据调用 POST /public/bitable/{app_token}/samo/status?table={table_id}。请求示例为 `{"action":"query","期次":"67","项目":"SAMO","UID":"00123"}`。query 会按期次、项目和 UID 建立或读取记录，status 仅读取已有状态，confirm 仅将原记录的已确认改为“是”。UID 使用字符串。重复匹配会拒绝写入。
 
-目标固定为 SAMO 确认表。请预建“期次”“项目”“UID”“已查询”“已确认”五个文本列，并为飞书应用开通读取、新增、更新和事件订阅权限。PUBLIC_WRITE_APP_TOKENS 只有一个应用时自动选用，有多个时需设置 SAMO_APP_TOKEN 指定其中一个。通用匿名新增接口禁止写入这张表。
+前端指定应用和确认表。请预建“期次”“项目”“UID”“已查询”“已确认”五个文本列，并为飞书应用开通读取、新增、更新和事件订阅权限。服务端只接受已获准的应用和确认表组合。通过 SAMO_STATUS_TABLE_ID 指定唯一授权表。应用必须在 PUBLIC_WRITE_APP_TOKENS 白名单内，有多个时还需通过 SAMO_APP_TOKEN 选定一个。未配置授权表时拒绝状态请求，通用匿名新增接口禁止向已配置的确认表写入。
 
 此接口不验证操作人身份。知道 UID 和期次的人可以发起确认。建议在入口限流。服务收到表格变更事件后立即使状态缓存失效，另有 30 秒缓存期限。并发写入由单实例内的表锁串行处理。

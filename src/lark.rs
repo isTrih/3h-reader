@@ -8,6 +8,7 @@ pub trait BitableReader: Send + Sync {
     async fn find_samo(
         &self,
         _app: &str,
+        _table: &str,
         _period: &str,
         _uid: &str,
     ) -> Result<Option<crate::samo::Row>, String> {
@@ -16,6 +17,7 @@ pub trait BitableReader: Send + Sync {
     async fn update_samo(
         &self,
         _app: &str,
+        _table: &str,
         _record: &str,
         _fields: serde_json::Value,
     ) -> Result<(), String> {
@@ -49,6 +51,7 @@ impl BitableReader for OpenLarkReader {
     async fn find_samo(
         &self,
         app: &str,
+        table: &str,
         period: &str,
         uid: &str,
     ) -> Result<Option<crate::samo::Row>, String> {
@@ -71,7 +74,7 @@ impl BitableReader for OpenLarkReader {
         };
         let mut page = SearchRecordRequest::new(self.client.docs.config().clone())
             .app_token(app.into())
-            .table_id(crate::samo::TABLE.into())
+            .table_id(table.into())
             .filter(filter)
             .automatic_fields(true)
             .page_size(2)
@@ -102,13 +105,14 @@ impl BitableReader for OpenLarkReader {
     async fn update_samo(
         &self,
         app: &str,
+        table: &str,
         record: &str,
         fields: serde_json::Value,
     ) -> Result<(), String> {
         use open_lark::docs::base::bitable::v1::app::table::record::UpdateRecordRequest;
         UpdateRecordRequest::new(self.client.docs.config().clone())
             .app_token(app.into())
-            .table_id(crate::samo::TABLE.into())
+            .table_id(table.into())
             .record_id(record.into())
             .fields(fields)
             .execute()

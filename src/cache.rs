@@ -20,7 +20,7 @@ impl CacheKey {
     }
 }
 
-type SamoRows = HashMap<(String, String, String), (std::time::Instant, crate::samo::Row)>;
+type SamoRows = HashMap<(CacheKey, String, String), (std::time::Instant, crate::samo::Row)>;
 
 #[derive(Default)]
 pub struct BitableCache {
@@ -115,12 +115,9 @@ impl BitableCache {
 
     pub async fn invalidate_tables(&self, app_token: &str, table_ids: &[String]) -> usize {
         let _barrier = self.invalidation_barrier.write().await;
-        if table_ids.iter().any(|id| id == crate::samo::TABLE) {
-            self.samo
-                .lock()
-                .await
-                .retain(|(app, _, _), _| app != app_token);
-        }
+        self.samo.lock().await.retain(|(key, _, _), _| {
+            key.app_token != app_token || !table_ids.contains(&key.table_id)
+        });
         let mut values = self.values.write().await;
         let before = values.len();
         values.retain(|key, _| {
@@ -134,7 +131,7 @@ impl BitableCache {
         self.samo
             .lock()
             .await
-            .retain(|(app, _, _), _| app != app_token);
+            .retain(|(key, _, _), _| key.app_token != app_token);
         let mut values = self.values.write().await;
         let before = values.len();
         values.retain(|key, _| key.app_token != app_token);

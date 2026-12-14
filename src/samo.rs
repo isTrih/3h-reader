@@ -1,8 +1,6 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-pub const TABLE: &str = "tblchJk8nj6q486L";
-
 #[derive(Clone)]
 pub struct Row {
     pub id: String,
@@ -41,20 +39,13 @@ pub async fn handle(
     let state = depot
         .get_typed::<Arc<AppState>>()
         .map_err(|_| ApiError::internal("服务状态不可用"))?;
-    // Never take a base, table, record ID or patch from the browser.
-    let apps = &state.public_write_app_tokens;
-    let selected = std::env::var("SAMO_APP_TOKEN")
-        .ok()
-        .filter(|v| !v.is_empty());
-    let app = match selected.as_ref() {
-        Some(value) if apps.contains(value) => value,
-        None if apps.len() == 1 => apps.iter().next().unwrap(),
-        _ => return Err(ApiError::Forbidden),
-    };
-    let key = CacheKey::new(app, TABLE);
-    if req.query::<String>("table").is_some() {
+    let key = table_key(req)?;
+    if state.status_target.as_ref() != Some(&key)
+        || !state.public_write_app_tokens.contains(&key.app_token)
+    {
         return Err(ApiError::Forbidden);
     }
+    let table = key.table_id.as_str();
     let input: Input = req
         .parse_json()
         .await
@@ -73,7 +64,7 @@ pub async fn handle(
     let app = &key.app_token;
     if state
         .cache
-        .ensure_subscription(app, TABLE, || state.reader.ensure_bitable_subscription(app))
+        .ensure_subscription(app, table, || state.reader.ensure_bitable_subscription(app))
         .await
         .is_err()
     {
@@ -81,7 +72,7 @@ pub async fn handle(
     }
     let lock = state.cache.key_lock(&key).await;
     let _guard = lock.lock().await;
-    let cache_key = (app.clone(), input.period.clone(), input.uid.clone());
+    let cache_key = (key.clone(), input.period.clone(), input.uid.clone());
     let barrier = state.cache.read_transaction().await;
     let cached = state.cache.samo.lock().await.get(&cache_key).cloned();
     let mut row = match cached {
@@ -93,7 +84,7 @@ pub async fn handle(
         _ => {
             let row = state
                 .reader
-                .find_samo(app, &input.period, &input.uid)
+                .find_samo(app, table, &input.period, &input.uid)
                 .await
                 .map_err(ApiError::Upstream)?;
             let mut cache = state.cache.samo.lock().await;
@@ -112,7 +103,7 @@ pub async fn handle(
         let fields = json!({"期次":input.period,"项目":"SAMO","UID":input.uid,"已查询":"是"});
         let id = state
             .reader
-            .create_record(app, TABLE, fields)
+            .create_record(app, table, fields)
             .await
             .map_err(ApiError::Upstream)?;
         row = Some(Row {
@@ -141,7 +132,7 @@ pub async fn handle(
     if let Some(fields) = patch {
         state
             .reader
-            .update_samo(app, &row.id, fields)
+            .update_samo(app, table, &row.id, fields)
             .await
             .map_err(ApiError::Upstream)?;
         row.modified = None;
@@ -150,7 +141,7 @@ pub async fn handle(
     if changed {
         state
             .cache
-            .invalidate_tables(app, &[TABLE.to_owned()])
+            .invalidate_tables(app, std::slice::from_ref(&key.table_id))
             .await;
         state
             .cache
@@ -185,9 +176,11 @@ mod tests {
         async fn find_samo(
             &self,
             app: &str,
+            table: &str,
             period: &str,
             uid: &str,
         ) -> Result<Option<Row>, String> {
+            assert_eq!(table, "tblFirst");
             assert_eq!((app, period, uid), ("base", "67", "00123"));
             self.reads.fetch_add(1, Ordering::SeqCst);
             Ok((self.creates.load(Ordering::SeqCst) > 0).then(|| Row {
@@ -203,7 +196,7 @@ mod tests {
             table: &str,
             fields: serde_json::Value,
         ) -> Result<String, String> {
-            assert_eq!(table, TABLE);
+            assert_eq!(table, "tblFirst");
             assert_eq!(
                 fields,
                 json!({"UID":"00123","期次":"67","项目":"SAMO","已查询":"是"})
@@ -214,9 +207,11 @@ mod tests {
         async fn update_samo(
             &self,
             _: &str,
+            table: &str,
             id: &str,
             fields: serde_json::Value,
         ) -> Result<(), String> {
+            assert_eq!(table, "tblFirst");
             assert_eq!(id, "rec1");
             assert_eq!(fields, json!({"已确认":"是"}));
             self.updates.fetch_add(1, Ordering::SeqCst);
@@ -228,7 +223,7 @@ mod tests {
     async fn query_and_confirm_are_idempotent_and_scoped() {
         let fake = Arc::new(Fake::default());
         let cache = Arc::new(BitableCache::default());
-        let state = AppState::new(
+        let mut state = AppState::new(
             "read".into(),
             "plain".into(),
             "secret",
@@ -236,14 +231,15 @@ mod tests {
             fake.clone(),
         )
         .with_public_write_app_tokens(HashSet::from(["base".into()]));
+        state.status_target = Some(CacheKey::new("base", "tblFirst"));
         let service = Service::new(create_router(Arc::new(state)));
-        let url = "http://localhost/public/samo/status";
+        let url = "http://localhost/public/bitable/base/samo/status?table=tblFirst";
         let post = |action: &str, project: &str| {
             TestClient::post(url)
                 .json(&json!({"action":action,"项目":project,"期次":"67","UID":"00123"}))
         };
         assert_eq!(
-            TestClient::post(format!("{url}?table=other"))
+            TestClient::post(url.replace("/base/", "/unknown/"))
                 .send(&service)
                 .await
                 .status_code,
@@ -269,8 +265,22 @@ mod tests {
         assert_eq!(fake.creates.load(Ordering::SeqCst), 1);
         assert_eq!(fake.updates.load(Ordering::SeqCst), 1);
         assert_eq!(fake.reads.load(Ordering::SeqCst), 4);
-        cache.invalidate_tables("base", &[TABLE.into()]).await;
+        cache.invalidate_tables("base", &["tblFirst".into()]).await;
         post("status", "SAMO").send(&service).await;
         assert_eq!(fake.reads.load(Ordering::SeqCst), 5);
+        let other = TestClient::post(url.replace("tblFirst", "tblSecond"))
+            .json(&json!({"action":"status","项目":"SAMO","期次":"67","UID":"00123"}))
+            .send(&service)
+            .await;
+        assert_eq!(other.status_code, Some(StatusCode::FORBIDDEN));
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 5);
+        cache.invalidate_tables("base", &["tblSecond".into()]).await;
+        post("status", "SAMO").send(&service).await;
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 5);
+        let forged = TestClient::post("http://localhost/public/bitable/base?table=tblFirst")
+            .json(&json!({"已确认":"是"}))
+            .send(&service)
+            .await;
+        assert_eq!(forged.status_code, Some(StatusCode::FORBIDDEN));
     }
 }

@@ -40,7 +40,13 @@ impl InvalidationBatch {
         self.clear_all |= incoming.clear_all;
         self.bitables.extend(incoming.bitables);
         for (app, table) in incoming.tables {
-            if table == crate::samo::TABLE {
+            if cache
+                .samo
+                .lock()
+                .await
+                .keys()
+                .any(|(key, _, _)| key.app_token == app && key.table_id == table)
+            {
                 cache.invalidate_tables(&app, &[table]).await;
             } else {
                 self.tables.insert((app, table));
@@ -194,12 +200,24 @@ mod tests {
     #[tokio::test]
     async fn samo_change_invalidates_before_quiet_window() {
         let cache = BitableCache::default();
-        let key = CacheKey::new("base", crate::samo::TABLE);
+        let key = CacheKey::new("base", "tblStatus");
         let other = CacheKey::new("base", "other");
+        cache.samo.lock().await.insert(
+            (key.clone(), "67".into(), "uid".into()),
+            (
+                std::time::Instant::now(),
+                crate::samo::Row {
+                    id: "rec1".into(),
+                    queried: true,
+                    confirmed: false,
+                    modified: None,
+                },
+            ),
+        );
         cache.insert(key.clone(), json!([])).await;
         cache.insert(other.clone(), json!([])).await;
         let mut batch = InvalidationBatch::default();
-        let payload = json!({"event":{"file_token":"base","table_id":crate::samo::TABLE}});
+        let payload = json!({"event":{"file_token":"base","table_id":"tblStatus"}});
         batch.ingest(payload.to_string().as_bytes(), &cache).await;
         assert!(cache.get(&key).await.is_none());
         assert!(cache.get(&other).await.is_some());
