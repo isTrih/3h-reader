@@ -41,7 +41,7 @@ async fn main() -> Result<()> {
             reader,
         )
         .with_write_token(config.write_token)
-        .with_public_write_tables(config.public_write_tables),
+        .with_public_write_app_tokens(config.public_write_app_tokens),
     );
 
     spawn_event_tasks(ws_config, cache);

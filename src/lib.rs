@@ -19,7 +19,7 @@ use error::ApiError;
 use lark::BitableReader;
 
 pub struct AppState {
-    public_write_tables: HashSet<CacheKey>,
+    public_write_app_tokens: HashSet<String>,
     write_token: Option<String>,
     pub auth_token: String,
     pub noencrypt_auth_token: String,
@@ -29,8 +29,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn with_public_write_tables(mut self, tables: HashSet<CacheKey>) -> Self {
-        self.public_write_tables = tables;
+    pub fn with_public_write_app_tokens(mut self, tokens: HashSet<String>) -> Self {
+        self.public_write_app_tokens = tokens;
         self
     }
 
@@ -48,7 +48,7 @@ impl AppState {
     ) -> Self {
         Self {
             write_token: None,
-            public_write_tables: HashSet::new(),
+            public_write_app_tokens: HashSet::new(),
             auth_token,
             noencrypt_auth_token,
             encryptor: Encryptor::new(encrypt_token),
@@ -187,7 +187,7 @@ async fn write_bitable(
     req: &mut Request,
     depot: &mut Depot,
 ) -> Result<Json<DataResponse>, ApiError> {
-    insert_record(req, depot, WriteScope::Private).await
+    insert_record(req, depot, WriteScope::Authenticated).await
 }
 
 #[handler]
@@ -200,7 +200,7 @@ async fn write_public_bitable(
 
 #[derive(PartialEq)]
 enum WriteScope {
-    Private,
+    Authenticated,
     Public,
 }
 
@@ -213,7 +213,7 @@ async fn insert_record(
     let state = depot
         .get_typed::<Arc<AppState>>()
         .map_err(|_| ApiError::internal("服务状态不可用"))?;
-    if scope == WriteScope::Public && !state.public_write_tables.contains(&key) {
+    if scope == WriteScope::Public && !state.public_write_app_tokens.contains(&key.app_token) {
         return Err(ApiError::Forbidden);
     }
     let fields = fields::expand(
@@ -223,15 +223,6 @@ async fn insert_record(
     )?;
     let lock = state.cache.key_lock(&key).await;
     let _guard = lock.lock().await;
-    // 排队期间分享权限可能变化。持锁后重新查询，不复用记录缓存。
-    let public = state
-        .reader
-        .internet_readable(&key.app_token)
-        .await
-        .map_err(ApiError::Upstream)?;
-    if public != (scope == WriteScope::Public) {
-        return Err(ApiError::Forbidden);
-    }
     let record_id = state
         .reader
         .create_record(&key.app_token, &key.table_id, fields)
@@ -338,23 +329,19 @@ mod tests {
     use super::*;
 
     struct FakeReader {
-        public: Result<bool, String>,
         calls: AtomicUsize,
     }
 
     #[async_trait]
     impl BitableReader for FakeReader {
-        async fn internet_readable(&self, _: &str) -> Result<bool, String> {
-            self.public.clone()
-        }
-
         async fn create_record(
             &self,
             app: &str,
             table: &str,
             fields: serde_json::Value,
         ) -> Result<String, String> {
-            assert_eq!((app, table), ("base-1", "tbl-1"));
+            assert_eq!(app, "base-1");
+            assert!(matches!(table, "tbl-1" | "tbl-2"));
             assert_eq!(fields, json!({"<dict>a":"x","数字":12}));
             Ok("rec1".into())
         }
@@ -374,12 +361,11 @@ mod tests {
     }
 
     fn test_state() -> Arc<AppState> {
-        state_for(Ok(false))
+        state_for(HashSet::new())
     }
 
-    fn state_for(public: Result<bool, String>) -> Arc<AppState> {
+    fn state_for(tokens: HashSet<String>) -> Arc<AppState> {
         let reader = Arc::new(FakeReader {
-            public,
             calls: AtomicUsize::new(0),
         });
         Arc::new(
@@ -391,21 +377,21 @@ mod tests {
                 reader,
             )
             .with_write_token(Some("write-test-token".into()))
-            .with_public_write_tables(HashSet::from([CacheKey::new("base-1", "tbl-1")])),
+            .with_public_write_app_tokens(tokens),
         )
     }
 
     #[tokio::test]
-    async fn write_routes_enforce_visibility_and_exact_table() {
+    async fn anonymous_write_allows_only_listed_apps_across_tables() {
         let body = json!({"dict":{"a":"x"},"数字":12});
         let public_url = "http://localhost/public/bitable/base-1?table=tbl-1";
         let private_url = "http://localhost/bitable/base-1?table=tbl-1";
-        let state = state_for(Ok(true));
+        let state = state_for(HashSet::from(["base-1".into()]));
         let key = CacheKey::new("base-1", "tbl-1");
         state.cache.insert(key.clone(), json!([])).await;
         let service = Service::new(create_router(state.clone()));
         for url in [
-            "http://localhost/public/bitable/base-1?table=tbl-2",
+            "http://localhost/public/bitable/base-10?table=tbl-2",
             "http://localhost/public/bitable/base-2?table=tbl-1",
         ] {
             assert_eq!(
@@ -418,13 +404,12 @@ mod tests {
             );
         }
         assert_eq!(
-            TestClient::post(private_url)
-                .bearer_auth("write-test-token")
+            TestClient::post("http://localhost/public/bitable/base-1?table=tbl-2")
                 .json(&body)
                 .send(&service)
                 .await
                 .status_code,
-            Some(StatusCode::FORBIDDEN)
+            Some(StatusCode::OK)
         );
         assert!(state.cache.get(&key).await.is_some());
         assert_eq!(
@@ -452,18 +437,6 @@ mod tests {
                 .status_code,
             Some(StatusCode::UNAUTHORIZED)
         );
-        let failed = Service::new(create_router(state_for(Err("timeout".into()))));
-        for url in [private_url, public_url] {
-            assert_eq!(
-                TestClient::post(url)
-                    .bearer_auth("write-test-token")
-                    .json(&body)
-                    .send(&failed)
-                    .await
-                    .status_code,
-                Some(StatusCode::BAD_GATEWAY)
-            );
-        }
     }
 
     #[tokio::test]

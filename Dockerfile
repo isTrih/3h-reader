@@ -2,6 +2,8 @@
 
 FROM rust:1.94-bookworm AS builder
 
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_NET_RETRY=5
+
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
