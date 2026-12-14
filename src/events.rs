@@ -31,6 +31,23 @@ struct InvalidationBatch {
 }
 
 impl InvalidationBatch {
+    async fn ingest(&mut self, payload: &[u8], cache: &BitableCache) {
+        let mut incoming = Self::default();
+        incoming.add_payload(payload);
+        if incoming.clear_all || !incoming.bitables.is_empty() {
+            cache.samo.lock().await.clear();
+        }
+        self.clear_all |= incoming.clear_all;
+        self.bitables.extend(incoming.bitables);
+        for (app, table) in incoming.tables {
+            if table == crate::samo::TABLE {
+                cache.invalidate_tables(&app, &[table]).await;
+            } else {
+                self.tables.insert((app, table));
+            }
+        }
+    }
+
     fn add_payload(&mut self, payload: &[u8]) {
         let Ok(envelope) = serde_json::from_slice::<EventEnvelope>(payload) else {
             self.clear_all = true;
@@ -149,11 +166,11 @@ async fn run_debounced_invalidation(
 ) {
     while let Some(payload) = receiver.recv().await {
         let mut batch = InvalidationBatch::default();
-        batch.add_payload(&payload);
+        batch.ingest(&payload, &cache).await;
 
         loop {
             match timeout(QUIET_PERIOD, receiver.recv()).await {
-                Ok(Some(payload)) => batch.add_payload(&payload),
+                Ok(Some(payload)) => batch.ingest(&payload, &cache).await,
                 Ok(None) => {
                     batch.flush(&cache).await;
                     return;
@@ -173,6 +190,20 @@ mod tests {
 
     use super::*;
     use crate::cache::CacheKey;
+
+    #[tokio::test]
+    async fn samo_change_invalidates_before_quiet_window() {
+        let cache = BitableCache::default();
+        let key = CacheKey::new("base", crate::samo::TABLE);
+        let other = CacheKey::new("base", "other");
+        cache.insert(key.clone(), json!([])).await;
+        cache.insert(other.clone(), json!([])).await;
+        let mut batch = InvalidationBatch::default();
+        let payload = json!({"event":{"file_token":"base","table_id":crate::samo::TABLE}});
+        batch.ingest(payload.to_string().as_bytes(), &cache).await;
+        assert!(cache.get(&key).await.is_none());
+        assert!(cache.get(&other).await.is_some());
+    }
 
     #[tokio::test]
     async fn extracts_nested_file_and_table_ids() {

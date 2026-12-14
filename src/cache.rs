@@ -20,8 +20,11 @@ impl CacheKey {
     }
 }
 
+type SamoRows = HashMap<(String, String, String), (std::time::Instant, crate::samo::Row)>;
+
 #[derive(Default)]
 pub struct BitableCache {
+    pub(crate) samo: Mutex<SamoRows>,
     values: RwLock<HashMap<CacheKey, Arc<serde_json::Value>>>,
     key_locks: Mutex<HashMap<CacheKey, Arc<Mutex<()>>>>,
     subscriptions: RwLock<HashMap<String, HashSet<String>>>,
@@ -112,6 +115,12 @@ impl BitableCache {
 
     pub async fn invalidate_tables(&self, app_token: &str, table_ids: &[String]) -> usize {
         let _barrier = self.invalidation_barrier.write().await;
+        if table_ids.iter().any(|id| id == crate::samo::TABLE) {
+            self.samo
+                .lock()
+                .await
+                .retain(|(app, _, _), _| app != app_token);
+        }
         let mut values = self.values.write().await;
         let before = values.len();
         values.retain(|key, _| {
@@ -122,6 +131,10 @@ impl BitableCache {
 
     pub async fn invalidate_bitable(&self, app_token: &str) -> usize {
         let _barrier = self.invalidation_barrier.write().await;
+        self.samo
+            .lock()
+            .await
+            .retain(|(app, _, _), _| app != app_token);
         let mut values = self.values.write().await;
         let before = values.len();
         values.retain(|key, _| key.app_token != app_token);
@@ -130,6 +143,7 @@ impl BitableCache {
 
     pub async fn invalidate_all(&self) -> usize {
         let _barrier = self.invalidation_barrier.write().await;
+        self.samo.lock().await.clear();
         let mut values = self.values.write().await;
         let count = values.len();
         values.clear();

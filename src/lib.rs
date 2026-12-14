@@ -5,6 +5,7 @@ pub mod error;
 pub mod events;
 mod fields;
 pub mod lark;
+mod samo;
 
 use std::{collections::HashSet, sync::Arc};
 
@@ -213,7 +214,9 @@ async fn insert_record(
     let state = depot
         .get_typed::<Arc<AppState>>()
         .map_err(|_| ApiError::internal("服务状态不可用"))?;
-    if scope == WriteScope::Public && !state.public_write_app_tokens.contains(&key.app_token) {
+    if scope == WriteScope::Public
+        && (key.table_id == samo::TABLE || !state.public_write_app_tokens.contains(&key.app_token))
+    {
         return Err(ApiError::Forbidden);
     }
     let fields = fields::expand(
@@ -305,6 +308,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .hoop(cors)
         .hoop(affix_state::inject(state))
         .push(Router::with_path("health").get(health))
+        .push(
+            Router::with_path("public/samo/status")
+                .options(preflight)
+                .post(samo::handle),
+        )
         .push(
             Router::with_path("public/bitable/{app_token}")
                 .options(preflight)

@@ -5,6 +5,22 @@ use open_lark::Client;
 
 #[async_trait]
 pub trait BitableReader: Send + Sync {
+    async fn find_samo(
+        &self,
+        _app: &str,
+        _period: &str,
+        _uid: &str,
+    ) -> Result<Option<crate::samo::Row>, String> {
+        Err("查询未启用".into())
+    }
+    async fn update_samo(
+        &self,
+        _app: &str,
+        _record: &str,
+        _fields: serde_json::Value,
+    ) -> Result<(), String> {
+        Err("更新未启用".into())
+    }
     async fn create_record(
         &self,
         app_token: &str,
@@ -30,6 +46,76 @@ impl OpenLarkReader {
 
 #[async_trait]
 impl BitableReader for OpenLarkReader {
+    async fn find_samo(
+        &self,
+        app: &str,
+        period: &str,
+        uid: &str,
+    ) -> Result<Option<crate::samo::Row>, String> {
+        use open_lark::docs::base::bitable::v1::app::table::record::{
+            FilterCondition, FilterInfo, SearchRecordRequest,
+        };
+        let identity = [("期次", period), ("项目", "SAMO"), ("UID", uid)];
+        let filter = FilterInfo {
+            conjunction: Some("and".into()),
+            conditions: Some(
+                identity
+                    .iter()
+                    .map(|(name, value)| FilterCondition {
+                        field_name: name.to_string(),
+                        operator: "is".into(),
+                        value: Some(vec![value.to_string()]),
+                    })
+                    .collect(),
+            ),
+        };
+        let mut page = SearchRecordRequest::new(self.client.docs.config().clone())
+            .app_token(app.into())
+            .table_id(crate::samo::TABLE.into())
+            .filter(filter)
+            .automatic_fields(true)
+            .page_size(2)
+            .execute()
+            .await
+            .map_err(|e| e.to_string())?;
+        if page.has_more || page.items.len() > 1 {
+            return Err("SAMO 匹配到重复记录".into());
+        }
+        let Some(record) = page.items.pop() else {
+            return Ok(None);
+        };
+        let fields = flatten_field_value(&record.fields);
+        if identity
+            .iter()
+            .any(|(name, value)| fields[*name].as_str() != Some(*value))
+        {
+            return Err("SAMO 记录标识不一致".into());
+        }
+        Ok(Some(crate::samo::Row {
+            id: record.record_id,
+            queried: fields["已查询"] == "是",
+            confirmed: fields["已确认"] == "是",
+            modified: record.last_modified_time,
+        }))
+    }
+
+    async fn update_samo(
+        &self,
+        app: &str,
+        record: &str,
+        fields: serde_json::Value,
+    ) -> Result<(), String> {
+        use open_lark::docs::base::bitable::v1::app::table::record::UpdateRecordRequest;
+        UpdateRecordRequest::new(self.client.docs.config().clone())
+            .app_token(app.into())
+            .table_id(crate::samo::TABLE.into())
+            .record_id(record.into())
+            .fields(fields)
+            .execute()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
     async fn create_record(
         &self,
         app_token: &str,
