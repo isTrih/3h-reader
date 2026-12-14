@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {
+    pub write_token: Option<String>,
     pub auth_token: String,
     pub noencrypt_auth_token: String,
     pub encrypt_token: String,
@@ -16,6 +17,9 @@ impl AppConfig {
         dotenvy::dotenv().ok();
 
         let config = Self {
+            write_token: std::env::var("writeToken")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
             auth_token: required_env("authToken")?,
             noencrypt_auth_token: required_env("noencrypt_authToken")?,
             encrypt_token: required_env("encryptToken")?,
@@ -26,6 +30,13 @@ impl AppConfig {
                 .unwrap_or_else(|_| "https://open.feishu.cn".to_owned()),
         };
 
+        if let Some(token) = &config.write_token
+            && (token.trim().len() < 16
+                || token == &config.auth_token
+                || token == &config.noencrypt_auth_token)
+        {
+            bail!("writeToken 至少需要 16 个字符且不能与读取令牌相同");
+        }
         if config.auth_token.len() < 16 {
             bail!("authToken 至少需要 16 个字符");
         }

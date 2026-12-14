@@ -32,13 +32,16 @@ async fn main() -> Result<()> {
     );
     let cache = Arc::new(BitableCache::default());
     let reader = Arc::new(OpenLarkReader::new(client));
-    let state = Arc::new(AppState::new(
-        config.auth_token,
-        config.noencrypt_auth_token,
-        &config.encrypt_token,
-        cache.clone(),
-        reader,
-    ));
+    let state = Arc::new(
+        AppState::new(
+            config.auth_token,
+            config.noencrypt_auth_token,
+            &config.encrypt_token,
+            cache.clone(),
+            reader,
+        )
+        .with_write_token(config.write_token),
+    );
 
     spawn_event_tasks(ws_config, cache);
 

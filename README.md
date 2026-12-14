@@ -1,6 +1,6 @@
 # OpenLark Bitable Service
 
-一个使用 Salvo 与 OpenLark 0.20.0 构建的只读 Web 服务。它读取指定飞书多维表格的全部记录，将原始 JSON 永久缓存在内存中，并用 AES-256-GCM 加密后返回。
+使用 Salvo 与 OpenLark 0.20.0 读取飞书多维表格，也可开启单条记录写入。读取支持明文和 AES-256-GCM 加密两种响应。
 
 ## 配置
 
@@ -60,6 +60,29 @@ curl "http://127.0.0.1:8080/bitable/US52wnvfniIRC0kAiyVcaltLnrh?table=tblQH0TVkK
 `authToken` 与 `noencrypt_authToken` 都至少需要 16 个字符且不能相同。未加密 Token 拥有读取原始业务数据的能力，必须按敏感凭据管理。
 
 服务允许任意域名、方法和请求头跨域，但读取接口始终校验认证头。不要在不可信的浏览器前端代码中暴露 `authToken` 或 `encryptToken`。
+
+## 新增记录与字典反查
+
+1. 给飞书应用“氕氘氚助手”开通新增记录的 API 权限，并授予目标多维表格编辑权限。仅读取时可保留阅读权限。
+2. 在服务端设置独立的 `writeToken`（至少 16 个字符，不能与两个读取令牌相同）并重启。未设置或留空时关闭写入。通过 HTTPS 调用部署的服务。
+3. 在飞书中预建列。下例的 `标题`、`<dict>a`、`标签` 为文本列，`数量`、`<dict><统计>点赞` 为数字列。服务不会自动改表结构。
+4. 每次 POST 提交一个非空 JSON 对象，成功返回 `{"data":{"record_id":"rec..."}}`。重复提交会新增多条记录。
+
+```bash
+url='http://127.0.0.1:8080/bitable/APP_TOKEN?table=TABLE_ID'
+curl "$url" -H "Authorization: Bearer $writeToken" \
+  -H 'Content-Type: application/json' \
+  -d '{"标题":"活动","数量":3,"dict":{"a":"x","统计":{"点赞":12}},"标签":["A","B"]}'
+curl "$url" -H "Authorization: Bearer $noencrypt_authToken"
+```
+
+写入成功立即清除该表缓存。GET 返回全表，自动按列名还原字典，示例记录如下。
+
+```json
+{"标题":"活动","数量":3,"dict":{"a":"x","统计":{"点赞":12}},"标签":"[\"A\",\"B\"]"}
+```
+
+顶层字段也接受序列化的字典，如 `{"dict":"{\"a\":\"x\"}"}`。空字典用文本列 `<dict>` 存储 `{}`。数组、布尔值和 null 写成 JSON 文本，读取时保持文本。字段名不能留空或包含尖括号。已有表的 `<dict>a` 列也会参与还原，若同时存在普通字段 `dict` 则保留原列避免覆盖。
 
 ## 缓存与飞书事件
 

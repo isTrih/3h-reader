@@ -5,6 +5,12 @@ use open_lark::Client;
 
 #[async_trait]
 pub trait BitableReader: Send + Sync {
+    async fn create_record(
+        &self,
+        app_token: &str,
+        table_id: &str,
+        fields: serde_json::Value,
+    ) -> Result<String, String>;
     async fn read_all(&self, app_token: &str, table_id: &str) -> Result<serde_json::Value, String>;
 
     async fn ensure_bitable_subscription(&self, _app_token: &str) -> Result<(), String> {
@@ -24,6 +30,23 @@ impl OpenLarkReader {
 
 #[async_trait]
 impl BitableReader for OpenLarkReader {
+    async fn create_record(
+        &self,
+        app_token: &str,
+        table_id: &str,
+        fields: serde_json::Value,
+    ) -> Result<String, String> {
+        use open_lark::docs::base::bitable::v1::app::table::record::CreateRecordRequest;
+        CreateRecordRequest::new(self.client.docs.config().clone())
+            .app_token(app_token.to_owned())
+            .table_id(table_id.to_owned())
+            .fields(fields)
+            .execute()
+            .await
+            .map(|response| response.record.record_id)
+            .map_err(|error| error.to_string())
+    }
+
     async fn read_all(&self, app_token: &str, table_id: &str) -> Result<serde_json::Value, String> {
         let records = self
             .client
@@ -77,7 +100,7 @@ fn flatten_records(records: serde_json::Value) -> serde_json::Value {
                 let Some(serde_json::Value::Object(fields)) = record.get("fields") else {
                     return serde_json::Value::Object(record);
                 };
-                serde_json::Value::Object(
+                crate::fields::restore(
                     fields
                         .iter()
                         .map(|(name, value)| (name.clone(), flatten_field_value(value)))
@@ -126,6 +149,18 @@ fn flatten_field_value(value: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_nested_fields_after_unwrapping_feishu_text() {
+        let input = serde_json::json!([{"fields": {
+            "<dict>a": [{"text":"x","type":"text"}],
+            "<dict><统计>点赞": 12
+        }}]);
+        assert_eq!(
+            flatten_records(input),
+            serde_json::json!([{"dict":{"a":"x","统计":{"点赞":12}}}])
+        );
+    }
 
     #[test]
     fn flattens_fields_and_text_wrappers() {

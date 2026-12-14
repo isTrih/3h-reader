@@ -3,6 +3,7 @@ pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod events;
+mod fields;
 pub mod lark;
 
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use error::ApiError;
 use lark::BitableReader;
 
 pub struct AppState {
+    write_token: Option<String>,
     pub auth_token: String,
     pub noencrypt_auth_token: String,
     pub encryptor: Encryptor,
@@ -26,6 +28,11 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn with_write_token(mut self, token: Option<String>) -> Self {
+        self.write_token = token;
+        self
+    }
+
     pub fn new(
         auth_token: String,
         noencrypt_auth_token: String,
@@ -34,6 +41,7 @@ impl AppState {
         reader: Arc<dyn BitableReader>,
     ) -> Self {
         Self {
+            write_token: None,
             auth_token,
             noencrypt_auth_token,
             encryptor: Encryptor::new(encrypt_token),
@@ -85,6 +93,21 @@ async fn require_auth(
         })
         .or_else(|| req.header::<String>("auth"));
 
+    if req.method() == Method::POST {
+        if !state
+            .write_token
+            .as_deref()
+            .zip(supplied.as_deref())
+            .is_some_and(|(expected, actual)| {
+                constant_time_equal(expected.as_bytes(), actual.as_bytes())
+            })
+        {
+            render_error(res, StatusCode::UNAUTHORIZED, "Unauthorized");
+            ctrl.skip_rest();
+        }
+        return;
+    }
+
     let mode = supplied.as_deref().and_then(|value| {
         let encrypted = constant_time_equal(value.as_bytes(), state.auth_token.as_bytes());
         let plaintext =
@@ -128,11 +151,7 @@ async fn preflight() -> StatusCode {
     StatusCode::OK
 }
 
-#[handler]
-async fn read_bitable(
-    req: &mut Request,
-    depot: &mut Depot,
-) -> Result<Json<DataResponse>, ApiError> {
+fn table_key(req: &Request) -> Result<CacheKey, ApiError> {
     let app_token = req
         .param::<String>("app_token")
         .filter(|value| !value.trim().is_empty())
@@ -141,10 +160,56 @@ async fn read_bitable(
         .query::<String>("table")
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| ApiError::BadRequest("缺少查询参数 table".to_owned()))?;
+    for id in [&app_token, &table_id] {
+        if !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(ApiError::BadRequest("表格或数据表标识无效".into()));
+        }
+    }
+    Ok(CacheKey::new(app_token, table_id))
+}
+
+#[handler]
+async fn write_bitable(
+    req: &mut Request,
+    depot: &mut Depot,
+) -> Result<Json<DataResponse>, ApiError> {
+    let key = table_key(req)?;
+    let fields = fields::expand(
+        req.parse_json()
+            .await
+            .map_err(|_| ApiError::BadRequest("请提交 JSON 对象".into()))?,
+    )?;
     let state = depot
         .get_typed::<Arc<AppState>>()
         .map_err(|_| ApiError::internal("服务状态不可用"))?;
-    let key = CacheKey::new(app_token, table_id);
+    let lock = state.cache.key_lock(&key).await;
+    let _guard = lock.lock().await;
+    let record_id = state
+        .reader
+        .create_record(&key.app_token, &key.table_id, fields)
+        .await
+        .map_err(ApiError::Upstream)?;
+    state
+        .cache
+        .invalidate_tables(&key.app_token, &[key.table_id])
+        .await;
+    Ok(Json(DataResponse {
+        data: json!({"record_id": record_id}),
+    }))
+}
+
+#[handler]
+async fn read_bitable(
+    req: &mut Request,
+    depot: &mut Depot,
+) -> Result<Json<DataResponse>, ApiError> {
+    let key = table_key(req)?;
+    let state = depot
+        .get_typed::<Arc<AppState>>()
+        .map_err(|_| ApiError::internal("服务状态不可用"))?;
 
     if let Err(error) = state
         .cache
@@ -208,6 +273,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             Router::with_path("bitable/{app_token}")
                 .hoop(require_auth)
                 .options(preflight)
+                .post(write_bitable)
                 .get(read_bitable),
         )
 }
@@ -227,6 +293,17 @@ mod tests {
 
     #[async_trait]
     impl BitableReader for FakeReader {
+        async fn create_record(
+            &self,
+            app: &str,
+            table: &str,
+            fields: serde_json::Value,
+        ) -> Result<String, String> {
+            assert_eq!((app, table), ("base-1", "tbl-1"));
+            assert_eq!(fields, json!({"<dict>a":"x","数字":12}));
+            Ok("rec1".into())
+        }
+
         async fn read_all(
             &self,
             app_token: &str,
@@ -238,17 +315,58 @@ mod tests {
     }
 
     fn test_service() -> Service {
+        Service::new(create_router(test_state()))
+    }
+
+    fn test_state() -> Arc<AppState> {
         let reader = Arc::new(FakeReader {
             calls: AtomicUsize::new(0),
         });
-        let state = Arc::new(AppState::new(
-            "0123456789abcdef".to_owned(),
-            "fedcba9876543210".to_owned(),
-            "encrypt-secret",
-            Arc::new(BitableCache::default()),
-            reader,
-        ));
-        Service::new(create_router(state))
+        Arc::new(
+            AppState::new(
+                "0123456789abcdef".to_owned(),
+                "fedcba9876543210".to_owned(),
+                "encrypt-secret",
+                Arc::new(BitableCache::default()),
+                reader,
+            )
+            .with_write_token(Some("write-test-token".into())),
+        )
+    }
+
+    #[tokio::test]
+    async fn write_checks_token_and_invalidates_cached_table() {
+        let state = test_state();
+        let key = CacheKey::new("base-1", "tbl-1");
+        state.cache.insert(key.clone(), json!([])).await;
+        let service = Service::new(create_router(state.clone()));
+        let url = "http://localhost/bitable/base-1?table=tbl-1";
+        let body = json!({"dict":{"a":"x"},"数字":12});
+        for token in ["0123456789abcdef", "fedcba9876543210"] {
+            let response = TestClient::post(url)
+                .bearer_auth(token)
+                .json(&body)
+                .send(&service)
+                .await;
+            assert_eq!(response.status_code, Some(StatusCode::UNAUTHORIZED));
+        }
+        let bad = TestClient::post(url)
+            .bearer_auth("write-test-token")
+            .json(&json!({}))
+            .send(&service)
+            .await;
+        assert_eq!(bad.status_code, Some(StatusCode::BAD_REQUEST));
+        assert!(state.cache.get(&key).await.is_some());
+        let mut response = TestClient::post(url)
+            .bearer_auth("write-test-token")
+            .json(&body)
+            .send(&service)
+            .await;
+        assert_eq!(
+            response.take_json::<serde_json::Value>().await.unwrap(),
+            json!({"data":{"record_id":"rec1"}})
+        );
+        assert!(state.cache.get(&key).await.is_none());
     }
 
     #[tokio::test]
