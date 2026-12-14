@@ -6,6 +6,7 @@ pub mod events;
 mod fields;
 pub mod lark;
 mod query_log;
+mod schema;
 mod status;
 
 use std::{collections::HashSet, sync::Arc};
@@ -32,6 +33,28 @@ pub struct AppState {
 }
 
 impl AppState {
+    async fn ensure_subscription(&self, key: &CacheKey) -> bool {
+        let result = async {
+            let real = self
+                .cache
+                .resolve_token(&key.app_token, || {
+                    self.reader.resolve_app_token(&key.app_token)
+                })
+                .await?;
+            self.cache
+                .ensure_subscription(&real, &key.table_id, || {
+                    self.reader.ensure_bitable_subscription(&real)
+                })
+                .await
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(table_id = %key.table_id, %error, "飞书事件订阅未就绪，继续读取，冷却后按需重试");
+            return false;
+        }
+        true
+    }
+
     pub fn with_trusted_proxy_ips(mut self, ips: HashSet<std::net::IpAddr>) -> Self {
         self.trusted_proxy_ips = ips;
         self
@@ -243,6 +266,11 @@ async fn insert_record(
     {
         return Err(ApiError::Forbidden);
     }
+    let lock = state.cache.key_lock(&key).await;
+    let _guard = lock.lock().await;
+    if scope == WriteScope::QueryLog {
+        schema::ensure(state, &key, schema::LOG).await?;
+    }
     // Anonymous inserts must not bypass the scoped confirmation transition.
     if scope == WriteScope::Public
         && (fields.get("已确认").is_some()
@@ -250,16 +278,16 @@ async fn insert_record(
             || (fields.get("项目").is_some()
                 && fields.get("UID").is_some()
                 && fields.get("期次").is_some()))
-        && state
-            .reader
-            .is_status_table(&key.app_token, &key.table_id)
-            .await
-            .map_err(ApiError::Upstream)?
+        && schema::is_status(
+            &state
+                .reader
+                .list_fields(&key.app_token, &key.table_id)
+                .await
+                .map_err(ApiError::Upstream)?,
+        )
     {
         return Err(ApiError::Forbidden);
     }
-    let lock = state.cache.key_lock(&key).await;
-    let _guard = lock.lock().await;
     let record_id = state
         .reader
         .create_record(&key.app_token, &key.table_id, fields)
@@ -284,23 +312,7 @@ async fn read_bitable(
         .get_typed::<Arc<AppState>>()
         .map_err(|_| ApiError::internal("服务状态不可用"))?;
 
-    if let Err(error) = state
-        .cache
-        .ensure_subscription(&key.app_token, &key.table_id, || {
-            let reader = state.reader.clone();
-            let app_token = key.app_token.clone();
-            async move { reader.ensure_bitable_subscription(&app_token).await }
-        })
-        .await
-    {
-        // 订阅权限/文档身份与读取权限可能不同；订阅失败不应阻断已有的读取能力。
-        tracing::warn!(
-            app_token = %key.app_token,
-            table_id = %key.table_id,
-            error = %error,
-            "飞书事件订阅检查失败，将继续读取多维表格"
-        );
-    }
+    let subscribed = state.ensure_subscription(&key).await;
 
     let records = if let Some(value) = state.cache.get(&key).await {
         value
@@ -316,7 +328,11 @@ async fn read_bitable(
                 .read_all(&key.app_token, &key.table_id)
                 .await
                 .map_err(ApiError::Upstream)?;
-            state.cache.insert(key, value).await
+            if subscribed {
+                state.cache.insert(key, value).await
+            } else {
+                Arc::new(value)
+            }
         }
     };
 

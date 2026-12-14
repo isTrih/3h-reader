@@ -4,6 +4,9 @@ use std::{
 };
 
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
+use tokio::time::{Duration, Instant};
+
+type RetryGate = Arc<Mutex<Option<Instant>>>;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CacheKey {
@@ -29,7 +32,8 @@ pub struct BitableCache {
     values: RwLock<HashMap<CacheKey, Arc<serde_json::Value>>>,
     key_locks: Mutex<HashMap<CacheKey, Arc<Mutex<()>>>>,
     subscriptions: RwLock<HashMap<String, HashSet<String>>>,
-    subscription_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    subscription_locks: Mutex<HashMap<String, RetryGate>>,
+    aliases: RwLock<HashMap<String, String>>,
     invalidation_barrier: RwLock<()>,
 }
 
@@ -52,6 +56,52 @@ impl BitableCache {
             .clone()
     }
 
+    async fn gate(&self, token: &str) -> RetryGate {
+        self.subscription_locks
+            .lock()
+            .await
+            .entry(token.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    pub(crate) async fn resolve_token<F, Fut>(
+        &self,
+        token: &str,
+        resolve: F,
+    ) -> Result<String, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<String, String>>,
+    {
+        if let Some(real) = self.aliases.read().await.get(token) {
+            return Ok(real.clone());
+        }
+        let gate = self.gate(token).await;
+        let mut retry = gate.lock().await;
+        if let Some(real) = self.aliases.read().await.get(token) {
+            return Ok(real.clone());
+        }
+        let real = attempt(&mut retry, resolve).await?;
+        let mut aliases = self.aliases.write().await;
+        aliases.insert(token.to_owned(), real.clone());
+        aliases.insert(real.clone(), real.clone());
+        Ok(real)
+    }
+
+    pub(crate) async fn related_tokens(&self, token: &str) -> HashSet<String> {
+        let aliases = self.aliases.read().await;
+        let real = aliases.get(token).map_or(token, String::as_str);
+        let mut tokens = HashSet::from([real.to_owned()]);
+        tokens.extend(
+            aliases
+                .iter()
+                .filter(|(_, value)| *value == real)
+                .map(|(key, _)| key.clone()),
+        );
+        tokens
+    }
+
     pub async fn ensure_subscription<F, Fut>(
         &self,
         app_token: &str,
@@ -72,22 +122,10 @@ impl BitableCache {
             return Ok(());
         }
 
-        let key_lock = {
-            let mut locks = self.subscription_locks.lock().await;
-            locks
-                .entry(app_token.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
-        let _guard = key_lock.lock().await;
-        if self.subscriptions.read().await.contains_key(app_token) {
-            self.subscriptions
-                .write()
-                .await
-                .entry(app_token.to_owned())
-                .or_default()
-                .insert(table_id.to_owned());
-            return Ok(());
+        let gate = self.gate(app_token).await;
+        let mut retry = gate.lock().await;
+        if !self.subscriptions.read().await.contains_key(app_token) {
+            attempt(&mut retry, subscribe).await?;
         }
 
         self.subscriptions
@@ -96,7 +134,7 @@ impl BitableCache {
             .entry(app_token.to_owned())
             .or_default()
             .insert(table_id.to_owned());
-        subscribe().await
+        Ok(())
     }
 
     #[cfg(test)]
@@ -116,26 +154,28 @@ impl BitableCache {
 
     pub async fn invalidate_tables(&self, app_token: &str, table_ids: &[String]) -> usize {
         let _barrier = self.invalidation_barrier.write().await;
+        let tokens = self.related_tokens(app_token).await;
         self.status_rows.lock().await.retain(|(key, _, _, _), _| {
-            key.app_token != app_token || !table_ids.contains(&key.table_id)
+            !tokens.contains(&key.app_token) || !table_ids.contains(&key.table_id)
         });
         let mut values = self.values.write().await;
         let before = values.len();
         values.retain(|key, _| {
-            key.app_token != app_token || !table_ids.iter().any(|id| id == &key.table_id)
+            !tokens.contains(&key.app_token) || !table_ids.contains(&key.table_id)
         });
         before - values.len()
     }
 
     pub async fn invalidate_bitable(&self, app_token: &str) -> usize {
         let _barrier = self.invalidation_barrier.write().await;
+        let tokens = self.related_tokens(app_token).await;
         self.status_rows
             .lock()
             .await
-            .retain(|(key, _, _, _), _| key.app_token != app_token);
+            .retain(|(key, _, _, _), _| !tokens.contains(&key.app_token));
         let mut values = self.values.write().await;
         let before = values.len();
-        values.retain(|key, _| key.app_token != app_token);
+        values.retain(|key, _| !tokens.contains(&key.app_token));
         before - values.len()
     }
 
@@ -157,6 +197,20 @@ impl BitableCache {
     pub(crate) async fn is_empty(&self) -> bool {
         self.values.read().await.is_empty()
     }
+}
+
+async fn attempt<T, Fut: std::future::Future<Output = Result<T, String>>>(
+    retry: &mut Option<Instant>,
+    run: impl FnOnce() -> Fut,
+) -> Result<T, String> {
+    if retry.is_some_and(|time| time > Instant::now()) {
+        return Err("订阅重试冷却中".into());
+    }
+    let result = run().await;
+    *retry = result
+        .is_err()
+        .then(|| Instant::now() + Duration::from_secs(60));
+    result
 }
 
 #[cfg(test)]
@@ -237,7 +291,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn records_failed_subscription_attempt_without_blocking_future_reads() {
+    async fn failed_subscription_retries_after_cooldown() {
         let cache = BitableCache::default();
         let result = cache
             .ensure_subscription("base-1", "table-1", || async {
@@ -245,11 +299,42 @@ mod tests {
             })
             .await;
         assert!(result.is_err());
+        assert!(cache.subscription_tables("base-1").await.is_empty());
+        assert!(
+            cache
+                .ensure_subscription("base-1", "table-1", || async {
+                    panic!("冷却期间不应访问飞书")
+                })
+                .await
+                .is_err()
+        );
+        *cache.gate("base-1").await.lock().await = Some(Instant::now());
+        cache
+            .ensure_subscription("base-1", "table-1", || async { Ok(()) })
+            .await
+            .unwrap();
         assert!(
             cache
                 .subscription_tables("base-1")
                 .await
                 .contains("table-1")
         );
+    }
+
+    #[tokio::test]
+    async fn aliases_share_document_invalidation() {
+        let cache = BitableCache::default();
+        for token in ["wiki", "other-wiki", "base"] {
+            cache
+                .resolve_token(token, || async { Ok("base".into()) })
+                .await
+                .unwrap();
+            cache.insert(CacheKey::new(token, "table"), json!([])).await;
+        }
+        cache
+            .insert(CacheKey::new("unrelated", "table"), json!([]))
+            .await;
+        assert_eq!(cache.invalidate_bitable("wiki").await, 3);
+        assert_eq!(cache.len().await, 1);
     }
 }

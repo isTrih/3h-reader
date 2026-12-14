@@ -5,8 +5,21 @@ use open_lark::Client;
 
 #[async_trait]
 pub trait BitableReader: Send + Sync {
-    async fn is_status_table(&self, _app: &str, _table: &str) -> Result<bool, String> {
-        Err("无法校验确认表结构".into())
+    async fn list_fields(
+        &self,
+        _app: &str,
+        _table: &str,
+    ) -> Result<std::collections::HashMap<String, i32>, String> {
+        Err("无法列出表字段".into())
+    }
+    async fn create_field(
+        &self,
+        _app: &str,
+        _table: &str,
+        _name: &str,
+        _kind: i32,
+    ) -> Result<(), String> {
+        Err("无法创建表字段".into())
     }
     async fn find_status(
         &self,
@@ -35,6 +48,10 @@ pub trait BitableReader: Send + Sync {
     ) -> Result<String, String>;
     async fn read_all(&self, app_token: &str, table_id: &str) -> Result<serde_json::Value, String>;
 
+    async fn resolve_app_token(&self, token: &str) -> Result<String, String> {
+        Ok(token.to_owned())
+    }
+
     async fn ensure_bitable_subscription(&self, _app_token: &str) -> Result<(), String> {
         Ok(())
     }
@@ -50,63 +67,92 @@ impl OpenLarkReader {
     }
 }
 
-// A dedicated confirmation table has exactly five editable text fields.
-// Automatically maintained fields such as the primary serial number are allowed.
-fn status_schema<'a>(fields: impl Iterator<Item = (&'a str, i32)>) -> bool {
-    let mut required = std::collections::HashSet::from(["期次", "项目", "UID", "已查询", "已确认"]);
-    for (name, kind) in fields {
-        match kind {
-            1 if required.remove(name) => {}
-            1001..=1005 => {}
-            _ => return false,
-        }
-    }
-    required.is_empty()
-}
-
-// OpenLark 0.20 的 Field 强制要求 is_hidden，飞书列出字段时可能省略它。
+// 飞书可能省略 is_hidden 等展示属性，列表和新增接口都只解析必要的数据。
 #[derive(Debug, serde::Deserialize)]
-struct StatusFieldPage {
+struct FieldPage {
     has_more: bool,
-    items: Vec<StatusField>,
+    page_token: Option<String>,
+    items: Vec<Field>,
 }
 
 #[derive(Debug, serde::Deserialize)]
-struct StatusField {
+struct Field {
     field_name: String,
     #[serde(rename = "type")]
     field_type: i32,
 }
 
-impl open_lark::prelude::ApiResponseTrait for StatusFieldPage {}
-
-impl StatusFieldPage {
-    fn matches_schema(&self) -> bool {
-        !self.has_more
-            && status_schema(
-                self.items
-                    .iter()
-                    .map(|field| (field.field_name.as_str(), field.field_type)),
-            )
-    }
+#[derive(Debug, serde::Deserialize)]
+struct CreatedField {
+    field: Field,
 }
+
+impl open_lark::prelude::ApiResponseTrait for FieldPage {}
+impl open_lark::prelude::ApiResponseTrait for CreatedField {}
 
 #[async_trait]
 impl BitableReader for OpenLarkReader {
-    async fn is_status_table(&self, app: &str, table: &str) -> Result<bool, String> {
+    async fn list_fields(
+        &self,
+        app: &str,
+        table: &str,
+    ) -> Result<std::collections::HashMap<String, i32>, String> {
         use open_lark::{docs::common::BitableApiV1, prelude::Transport};
-        let request = BitableApiV1::FieldList(app.into(), table.into())
-            .to_request::<StatusFieldPage>()
-            .query("page_size", "100");
-        Transport::<StatusFieldPage>::request_typed(
+        let mut fields = std::collections::HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut request = BitableApiV1::FieldList(app.into(), table.into())
+                .to_request::<FieldPage>()
+                .query("page_size", "100");
+            if let Some(token) = cursor {
+                request = request.query("page_token", token);
+            }
+            let page = Transport::<FieldPage>::request_typed(
+                request,
+                self.client.docs.config(),
+                None,
+                "列出字段",
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            fields.extend(page.items.into_iter().map(|f| (f.field_name, f.field_type)));
+            if !page.has_more {
+                return Ok(fields);
+            }
+            let next = page
+                .page_token
+                .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+                .ok_or("飞书字段列表分页标记缺失或重复")?;
+            cursor = Some(next);
+        }
+    }
+
+    async fn create_field(
+        &self,
+        app: &str,
+        table: &str,
+        name: &str,
+        kind: i32,
+    ) -> Result<(), String> {
+        use open_lark::{docs::common::BitableApiV1, prelude::Transport};
+        let body = serde_json::json!({"field_name":name,"type":kind});
+        let request = BitableApiV1::FieldCreate(app.into(), table.into())
+            .to_request::<CreatedField>()
+            .body(body.to_string().into_bytes());
+        let created = Transport::<CreatedField>::request_typed(
             request,
             self.client.docs.config(),
             None,
-            "校验确认表字段",
+            "新增字段",
         )
         .await
-        .map(|page| page.matches_schema())
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("创建字段 {name} 失败: {e}"))?
+        .field;
+        if created.field_name != name || created.field_type != kind {
+            return Err(format!("飞书创建的字段与预期不符: {name}"));
+        }
+        Ok(())
     }
     async fn find_status(
         &self,
@@ -210,6 +256,19 @@ impl BitableReader for OpenLarkReader {
             .map_err(|error| error.to_string())
     }
 
+    async fn resolve_app_token(&self, token: &str) -> Result<String, String> {
+        use open_lark::docs::base::bitable::v1::app::GetAppRequest;
+        let response = GetAppRequest::new(self.client.docs.config().clone())
+            .app_token(token)
+            .execute()
+            .await
+            .map_err(|error| format!("解析多维表格标识失败: {error}"))?;
+        if response.app.app_token.is_empty() {
+            return Err("多维表格详情缺少 app_token".into());
+        }
+        Ok(response.app.app_token)
+    }
+
     async fn ensure_bitable_subscription(&self, app_token: &str) -> Result<(), String> {
         use open_lark::docs::ccm::drive::v1::file::{GetSubscribeRequest, SubscribeFileRequest};
 
@@ -218,21 +277,16 @@ impl BitableReader for OpenLarkReader {
             .execute()
             .await
         {
-            Ok(status) if status.is_subscribe => {}
-            Ok(_) => {
-                SubscribeFileRequest::new(config, app_token, "bitable")
-                    .execute()
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
-            Err(error) if error.to_string().contains("1069605") => {
-                SubscribeFileRequest::new(config, app_token, "bitable")
-                    .execute()
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
-            Err(error) => return Err(error.to_string()),
+            Ok(status) if status.is_subscribe => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.to_string().contains("1069605") => {}
+            Err(error) => return Err(format!("查询订阅状态失败: {error}")),
         }
+        SubscribeFileRequest::new(config, app_token, "bitable")
+            .execute()
+            .await
+            .map_err(|error| format!("创建订阅失败: {error}"))?;
+        tracing::info!("已创建飞书多维表格事件订阅");
         Ok(())
     }
 }
@@ -302,47 +356,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_fields_tolerate_omitted_visibility_but_require_complete_schema() {
+    fn field_responses_tolerate_missing_visibility() {
         use serde_json::json;
-        let mut data = json!({"has_more":false,"items":[
-            {"field_name":"期次","type":1,"field_id":"fld1","is_primary":true},
-            {"field_name":"项目","type":1,"is_hidden":false},
-            {"field_name":"UID","type":1,"is_hidden":null},
-            {"field_name":"已查询","type":1},
-            {"field_name":"已确认","type":1}
-        ]});
-        let parse = |value| serde_json::from_value::<StatusFieldPage>(value);
-        assert!(parse(data.clone()).unwrap().matches_schema());
-        data["has_more"] = json!(true);
-        assert!(!parse(data.clone()).unwrap().matches_schema());
-        data["has_more"] = json!(false);
-        data["items"][0]["type"] = json!(2);
-        assert!(!parse(data.clone()).unwrap().matches_schema());
-        for invalid in [json!({"type":1}), json!({"field_name":"期次"})] {
-            data["items"][0] = invalid;
-            assert!(parse(data.clone()).is_err());
+        let field = json!({"field_name":"UID","type":1});
+        let page: FieldPage =
+            serde_json::from_value(json!({"has_more":false,"items":[field]})).unwrap();
+        assert_eq!(page.items[0].field_name, "UID");
+        let created: CreatedField = serde_json::from_value(json!({"field":field})).unwrap();
+        assert_eq!(created.field.field_type, 1);
+        for invalid in [json!({"type":1}), json!({"field_name":"UID"})] {
+            assert!(serde_json::from_value::<Field>(invalid).is_err());
         }
-    }
-
-    #[test]
-    fn dedicated_status_table_only() {
-        let fields = [
-            ("编号", 1005),
-            ("期次", 1),
-            ("项目", 1),
-            ("UID", 1),
-            ("已查询", 1),
-            ("已确认", 1),
-        ];
-        assert!(status_schema(fields.into_iter()));
-        assert!(status_schema(
-            fields.into_iter().chain([("修改时间", 1002)])
-        ));
-        assert!(!status_schema(fields.into_iter().take(5)));
-        assert!(!status_schema(fields.into_iter().chain([("金额", 2)])));
-        assert!(!status_schema(
-            [("项目", 1), ("IP地址", 1), ("查询KEY", 1)].into_iter()
-        ));
     }
 
     #[test]

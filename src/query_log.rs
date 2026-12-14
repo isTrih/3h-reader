@@ -81,6 +81,16 @@ mod tests {
     struct Logger(Mutex<Vec<serde_json::Value>>);
     #[async_trait::async_trait]
     impl BitableReader for Logger {
+        async fn list_fields(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<std::collections::HashMap<String, i32>, String> {
+            Ok(schema::LOG
+                .iter()
+                .map(|&(name, kind)| (name.to_owned(), kind))
+                .collect())
+        }
         async fn create_record(
             &self,
             app: &str,

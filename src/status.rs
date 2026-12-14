@@ -73,24 +73,10 @@ pub async fn handle(
     {
         return Ok(status_response(row));
     }
-    if !state
-        .reader
-        .is_status_table(app, table)
-        .await
-        .map_err(ApiError::Upstream)?
-    {
-        return Err(ApiError::Forbidden);
-    }
-    if state
-        .cache
-        .ensure_subscription(app, table, || state.reader.ensure_bitable_subscription(app))
-        .await
-        .is_err()
-    {
-        tracing::warn!("确认表事件订阅失败，使用短时缓存");
-    }
     let lock = state.cache.key_lock(&key).await;
     let _guard = lock.lock().await;
+    schema::ensure(state, &key, schema::STATUS).await?;
+    state.ensure_subscription(&key).await;
     let barrier = state.cache.read_transaction().await;
     let cached = state
         .cache
@@ -200,11 +186,19 @@ mod tests {
     }
     #[async_trait]
     impl BitableReader for Fake {
-        async fn is_status_table(&self, app: &str, table: &str) -> Result<bool, String> {
-            Ok(matches!(
-                (app, table),
-                ("base", "tblFirst") | ("second", "tblAlternative")
-            ))
+        async fn list_fields(
+            &self,
+            _: &str,
+            table: &str,
+        ) -> Result<std::collections::HashMap<String, i32>, String> {
+            let mut fields: std::collections::HashMap<_, _> = schema::STATUS
+                .iter()
+                .map(|&(name, kind)| (name.to_owned(), kind))
+                .collect();
+            if matches!(table, "tblSecond" | "tblLog") {
+                fields.insert("UID".into(), 2);
+            }
+            Ok(fields)
         }
         async fn read_all(&self, _: &str, _: &str) -> Result<serde_json::Value, String> {
             panic!("no full scans")
@@ -324,7 +318,7 @@ mod tests {
             .json(&json!({"action":"status","项目":"SAMO","期次":"67","UID":"00123"}))
             .send(&service)
             .await;
-        assert_eq!(other.status_code, Some(StatusCode::FORBIDDEN));
+        assert_eq!(other.status_code, Some(StatusCode::BAD_REQUEST));
         assert_eq!(fake.reads.load(Ordering::SeqCst), 5);
         cache.invalidate_tables("base", &["tblSecond".into()]).await;
         post("status", "SAMO").send(&service).await;
@@ -341,7 +335,7 @@ mod tests {
                 .json(&json!({"action":action,"项目":"SAMO","期次":"67","UID":"00123"}))
                 .send(&service)
                 .await;
-            assert_eq!(other.status_code, Some(StatusCode::FORBIDDEN));
+            assert_eq!(other.status_code, Some(StatusCode::BAD_REQUEST));
         }
         assert_eq!(fake.reads.load(Ordering::SeqCst), 6);
         assert_eq!(fake.updates.load(Ordering::SeqCst), 1);

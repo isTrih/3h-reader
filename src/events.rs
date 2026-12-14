@@ -34,18 +34,27 @@ impl InvalidationBatch {
     async fn ingest(&mut self, payload: &[u8], cache: &BitableCache) {
         let mut incoming = Self::default();
         incoming.add_payload(payload);
-        if incoming.clear_all || !incoming.bitables.is_empty() {
+        if incoming.clear_all {
             cache.status_rows.lock().await.clear();
+        }
+        for app in &incoming.bitables {
+            let tokens = cache.related_tokens(app).await;
+            cache
+                .status_rows
+                .lock()
+                .await
+                .retain(|(key, _, _, _), _| !tokens.contains(&key.app_token));
         }
         self.clear_all |= incoming.clear_all;
         self.bitables.extend(incoming.bitables);
         for (app, table) in incoming.tables {
+            let tokens = cache.related_tokens(&app).await;
             if cache
                 .status_rows
                 .lock()
                 .await
                 .keys()
-                .any(|(key, _, _, _)| key.app_token == app && key.table_id == table)
+                .any(|(key, _, _, _)| tokens.contains(&key.app_token) && key.table_id == table)
             {
                 cache.invalidate_tables(&app, &[table]).await;
             } else {
@@ -200,8 +209,12 @@ mod tests {
     #[tokio::test]
     async fn status_change_invalidates_before_quiet_window() {
         let cache = BitableCache::default();
-        let key = CacheKey::new("base", "tblStatus");
-        let other = CacheKey::new("base", "other");
+        cache
+            .resolve_token("wiki", || async { Ok("base".into()) })
+            .await
+            .unwrap();
+        let key = CacheKey::new("wiki", "tblStatus");
+        let other = CacheKey::new("wiki", "other");
         cache.status_rows.lock().await.insert(
             (key.clone(), "demo".into(), "67".into(), "uid".into()),
             (
@@ -219,8 +232,18 @@ mod tests {
         let mut batch = InvalidationBatch::default();
         let payload = json!({"event":{"file_token":"base","table_id":"tblStatus"}});
         batch.ingest(payload.to_string().as_bytes(), &cache).await;
+        assert!(cache.status_rows.lock().await.is_empty());
         assert!(cache.get(&key).await.is_none());
         assert!(cache.get(&other).await.is_some());
+        batch
+            .ingest(
+                br#"{"event":{"file_token":"base","table_id":"other"}}"#,
+                &cache,
+            )
+            .await;
+        assert!(cache.get(&other).await.is_some());
+        batch.flush(&cache).await;
+        assert!(cache.get(&other).await.is_none());
     }
 
     #[tokio::test]
