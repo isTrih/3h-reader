@@ -76,6 +76,14 @@ fn parse_public_tables(raw: &str) -> Result<HashSet<CacheKey>> {
         .collect()
 }
 
+fn required_env(name: &str) -> Result<String> {
+    let value = std::env::var(name).with_context(|| format!("缺少环境变量 {name}"))?;
+    if value.trim().is_empty() {
+        bail!("环境变量 {name} 不能为空");
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,12 +96,4 @@ mod tests {
         assert_eq!(pairs.len(), 2);
         assert!(!pairs.contains(&CacheKey::new("a", "t2")));
     }
-}
-
-fn required_env(name: &str) -> Result<String> {
-    let value = std::env::var(name).with_context(|| format!("缺少环境变量 {name}"))?;
-    if value.trim().is_empty() {
-        bail!("环境变量 {name} 不能为空");
-    }
-    Ok(value)
 }

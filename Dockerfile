@@ -23,7 +23,8 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=cargo-target-${TARGETPLATFORM},target=/app/target \
     touch src/main.rs src/lib.rs \
-    && cargo build --locked --release
+    && cargo build --locked --release \
+    && cp target/release/openlark-bitable-service /app/openlark-bitable-service
 
 FROM debian:bookworm-slim AS runtime
 
@@ -32,7 +33,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home app
 
-COPY --from=builder /app/target/release/openlark-bitable-service /usr/local/bin/openlark-bitable-service
+COPY --from=builder /app/openlark-bitable-service /usr/local/bin/openlark-bitable-service
 
 USER 10001
 
