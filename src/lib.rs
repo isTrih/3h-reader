@@ -267,6 +267,9 @@ async fn insert_record(
     // Anonymous inserts must not bypass the scoped confirmation transition.
     if scope == WriteScope::Public
         && (fields.get("已确认").is_some()
+            || schema::STATUS[3..]
+                .iter()
+                .any(|(name, _)| fields.get(*name).is_some())
             || fields.get("已查询").is_some()
             || (fields.get("项目").is_some()
                 && fields.get("UID").is_some()

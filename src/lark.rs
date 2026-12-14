@@ -280,8 +280,11 @@ impl BitableReader for OpenLarkReader {
         }
         Ok(Some(crate::status::Row {
             id: record.record_id,
-            queried: fields["已查询"] == "是",
-            confirmed: fields["已确认"] == "是",
+            daily_queries: query_count(&fields["日常查询"])?,
+            data_queries: query_count(&fields["数据已查询"])?,
+            bonus_queries: query_count(&fields["奖金已查询"])?,
+            data_confirmed: fields["数据确认"] == "是",
+            bonus_confirmed: fields["奖金确认"] == "是",
             modified: record.last_modified_time,
         }))
     }
@@ -368,6 +371,18 @@ impl BitableReader for OpenLarkReader {
     }
 }
 
+fn query_count(value: &serde_json::Value) -> Result<u64, String> {
+    if value.is_null() || value.as_str() == Some("") {
+        return Ok(0);
+    }
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| *n >= 0.0 && *n < 9_007_199_254_740_991.0 && n.fract() == 0.0)
+        .map(|n| n as u64)
+        .ok_or_else(|| "查询次数必须是非负整数".to_owned())
+}
+
 fn flatten_records(records: serde_json::Value) -> serde_json::Value {
     let serde_json::Value::Array(records) = records else {
         return records;
@@ -431,6 +446,17 @@ fn flatten_field_value(value: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counters_accept_blank_and_integer_cells_and_reject_corrupt_values() {
+        use serde_json::json;
+        for (v, expected) in [(json!(null), 0), (json!(3.0), 3), (json!("12"), 12)] {
+            assert_eq!(query_count(&v).unwrap(), expected);
+        }
+        for v in [json!(-1), json!(1.2), json!("是")] {
+            assert!(query_count(&v).is_err());
+        }
+    }
 
     #[test]
     fn field_responses_tolerate_missing_visibility() {

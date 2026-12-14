@@ -7,14 +7,17 @@ const SINGLE_SELECT: i32 = 3;
 const DATETIME: i32 = 5;
 
 fn accepts_single_select(name: &str) -> bool {
-    matches!(name, "项目" | "已查询" | "已确认")
+    matches!(name, "项目" | "奖金确认" | "数据确认")
 }
 pub const STATUS: &[(&str, i32)] = &[
     ("期次", TEXT),
     ("项目", TEXT),
     ("UID", TEXT),
-    ("已查询", TEXT),
-    ("已确认", TEXT),
+    ("日常查询", NUMBER),
+    ("数据已查询", NUMBER),
+    ("奖金已查询", NUMBER),
+    ("奖金确认", TEXT),
+    ("数据确认", TEXT),
 ];
 pub const LOG: &[(&str, i32)] = &[
     ("时间", DATETIME),
@@ -25,7 +28,13 @@ pub const LOG: &[(&str, i32)] = &[
 ];
 
 pub fn is_status(fields: &HashMap<String, i32>) -> bool {
-    STATUS.iter().all(|(name, _)| fields.contains_key(*name))
+    ["期次", "项目", "UID"]
+        .iter()
+        .all(|name| fields.contains_key(*name))
+        && (fields.contains_key("已查询")
+            || STATUS[3..]
+                .iter()
+                .any(|(name, _)| fields.contains_key(*name)))
 }
 
 // 调用方已校验白名单和输入，并持有子表锁。只使用服务端定义的固定列。
@@ -40,6 +49,14 @@ pub async fn ensure(
         .list_fields(app, table)
         .await
         .map_err(ApiError::Upstream)?;
+    if required == STATUS
+        && ((fields.contains_key("已确认") && !fields.contains_key("奖金确认"))
+            || (fields.contains_key("已查询") && !fields.contains_key("奖金已查询")))
+    {
+        return Err(ApiError::BadRequest(
+            "请先将旧的已查询、已确认列迁移至奖金已查询（数字）、奖金确认，保留历史记录".into(),
+        ));
+    }
     let compatible = |name: &str, expected: i32, actual: i32| {
         expected == actual
             || (expected == DATETIME && actual == NUMBER)
@@ -52,6 +69,8 @@ pub async fn ensure(
         {
             let expected = if kind == DATETIME {
                 "日期或数字"
+            } else if kind == NUMBER {
+                "数字"
             } else if accepts_single_select(name) {
                 "文本或单选"
             } else {

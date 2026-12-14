@@ -1,20 +1,26 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Row {
     pub id: String,
-    pub queried: bool,
-    pub confirmed: bool,
+    pub daily_queries: u64,
+    pub data_queries: u64,
+    pub bonus_queries: u64,
+    pub data_confirmed: bool,
+    pub bonus_confirmed: bool,
     pub modified: Option<i64>,
 }
 
 #[derive(serde::Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 enum Action {
-    Query,
+    QueryDaily,
+    QueryData,
+    QueryBonus,
     Status,
-    Confirm,
+    ConfirmData,
+    ConfirmBonus,
 }
 
 #[derive(serde::Deserialize)]
@@ -78,95 +84,77 @@ pub async fn handle(
     schema::ensure(state, &key, schema::STATUS).await?;
     state.ensure_subscription(&key).await;
     let barrier = state.cache.read_transaction().await;
-    let cached = state
-        .cache
-        .status_rows
-        .lock()
+    // All mutations read the latest counters under the table lock. Only status can use the cache.
+    let current = state
+        .reader
+        .find_status(app, table, &input.project, &input.period, &input.uid)
         .await
-        .get(&cache_key)
-        .cloned();
-    let mut row = match cached {
-        Some((time, row))
-            if input.action != Action::Confirm && time.elapsed() < Duration::from_secs(30) =>
-        {
-            Some(row)
-        }
-        _ => {
-            let row = state
-                .reader
-                .find_status(app, table, &input.project, &input.period, &input.uid)
-                .await
-                .map_err(ApiError::Upstream)?;
-            let mut cache = state.cache.status_rows.lock().await;
-            cache.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(30));
-            if let Some(value) = &row {
-                cache.insert(cache_key.clone(), (Instant::now(), value.clone()));
-            } else {
-                cache.remove(&cache_key);
-            }
-            row
-        }
-    };
+        .map_err(ApiError::Upstream)?;
     drop(barrier);
-    let mut changed = false;
-    if input.action == Action::Query && row.is_none() {
-        let fields =
-            json!({"期次":input.period,"项目":input.project,"UID":input.uid,"已查询":"是"});
-        let id = state
-            .reader
-            .create_record(app, table, fields)
-            .await
-            .map_err(ApiError::Upstream)?;
-        row = Some(Row {
-            id,
-            queried: true,
-            confirmed: false,
-            modified: None,
-        });
-        changed = true;
-    }
-    let mut row = row.ok_or_else(|| ApiError::BadRequest("请先查询本期数据".into()))?;
+    let create = current.is_none();
+    let mut row = current.unwrap_or_default();
     let patch = match input.action {
-        Action::Query if !row.queried => {
-            row.queried = true;
-            Some(json!({"已查询":"是"}))
+        Action::QueryDaily => {
+            row.daily_queries += 1;
+            Some(json!({"日常查询":row.daily_queries}))
         }
-        Action::Confirm if !row.queried => {
+        Action::QueryData => {
+            row.data_queries += 1;
+            Some(json!({"数据已查询":row.data_queries}))
+        }
+        Action::QueryBonus => {
+            row.bonus_queries += 1;
+            Some(json!({"奖金已查询":row.bonus_queries}))
+        }
+        Action::Status if create => return Err(ApiError::BadRequest("请先查询本期数据".into())),
+        Action::ConfirmData if row.data_queries == 0 => {
             return Err(ApiError::BadRequest("请先查询本期数据".into()));
         }
-        Action::Confirm if !row.confirmed => {
-            row.confirmed = true;
-            Some(json!({"已确认":"是"}))
+        Action::ConfirmBonus if row.bonus_queries == 0 => {
+            return Err(ApiError::BadRequest("请先查询本期奖金".into()));
+        }
+        Action::ConfirmData if !row.data_confirmed => {
+            row.data_confirmed = true;
+            Some(json!({"数据确认":"是"}))
+        }
+        Action::ConfirmBonus if !row.bonus_confirmed => {
+            row.bonus_confirmed = true;
+            Some(json!({"奖金确认":"是"}))
         }
         _ => None,
     };
-    if let Some(fields) = patch {
-        state
-            .reader
-            .update_status(app, table, &row.id, fields)
-            .await
-            .map_err(ApiError::Upstream)?;
+    if let Some(mut fields) = patch {
+        if create {
+            fields["期次"] = json!(input.period);
+            fields["项目"] = json!(input.project);
+            fields["UID"] = json!(input.uid);
+            row.id = state
+                .reader
+                .create_record(app, table, fields)
+                .await
+                .map_err(ApiError::Upstream)?;
+        } else {
+            state
+                .reader
+                .update_status(app, table, &row.id, fields)
+                .await
+                .map_err(ApiError::Upstream)?;
+        }
         row.modified = None;
-        changed = true;
-    }
-    if changed {
         state
             .cache
             .invalidate_tables(app, std::slice::from_ref(&key.table_id))
             .await;
-        state
-            .cache
-            .status_rows
-            .lock()
-            .await
-            .insert(cache_key, (Instant::now(), row.clone()));
     }
+    let mut cache = state.cache.status_rows.lock().await;
+    cache.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(30));
+    cache.insert(cache_key, (Instant::now(), row.clone()));
     Ok(status_response(&row))
 }
 
 fn status_response(row: &Row) -> Json<DataResponse> {
     Json(DataResponse {
-        data: json!({"queried":row.queried,"confirmed":row.confirmed,"modified":row.modified}),
+        data: json!({"daily_queries":row.daily_queries,"data_queries":row.data_queries,"bonus_queries":row.bonus_queries,"data_confirmed":row.data_confirmed,"bonus_confirmed":row.bonus_confirmed,"modified":row.modified}),
     })
 }
 
@@ -182,7 +170,7 @@ mod tests {
         creates: AtomicUsize,
         updates: AtomicUsize,
         reads: AtomicUsize,
-        confirmations: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+        confirmations: std::sync::Mutex<std::collections::HashMap<String, Row>>,
     }
     #[async_trait]
     impl BitableReader for Fake {
@@ -199,8 +187,8 @@ mod tests {
                 fields.insert("UID".into(), 2);
             }
             if table == "tblFirst" {
-                fields.insert("已查询".into(), 3);
-                fields.insert("已确认".into(), 3);
+                fields.insert("数据确认".into(), 3);
+                fields.insert("奖金确认".into(), 3);
                 fields.insert("备注".into(), 1);
                 fields.insert("计算结果".into(), 20);
             }
@@ -223,17 +211,7 @@ mod tests {
             ));
             assert_eq!((period, uid), ("67", "00123"));
             self.reads.fetch_add(1, Ordering::SeqCst);
-            Ok(self
-                .confirmations
-                .lock()
-                .unwrap()
-                .get(project)
-                .map(|&confirmed| Row {
-                    id: project.into(),
-                    queried: true,
-                    confirmed,
-                    modified: Some(123),
-                }))
+            Ok(self.confirmations.lock().unwrap().get(project).cloned())
         }
         async fn create_record(
             &self,
@@ -243,16 +221,20 @@ mod tests {
         ) -> Result<String, String> {
             assert_eq!(table, "tblFirst");
             let project = fields["项目"].as_str().unwrap();
-            assert_eq!(
-                fields,
-                json!({"UID":"00123","期次":"67","项目":project,"已查询":"是"})
-            );
+            assert_eq!(fields["期次"], "67");
+            assert_eq!(fields["UID"], "00123");
+            assert_eq!(fields.as_object().unwrap().len(), 4);
             self.creates.fetch_add(1, Ordering::SeqCst);
+            let mut row = Row {
+                id: project.into(),
+                ..Default::default()
+            };
+            apply_patch(&mut row, &fields);
             assert!(
                 self.confirmations
                     .lock()
                     .unwrap()
-                    .insert(project.into(), false)
+                    .insert(project.into(), row)
                     .is_none()
             );
             Ok(project.into())
@@ -265,15 +247,32 @@ mod tests {
             fields: serde_json::Value,
         ) -> Result<(), String> {
             assert_eq!(table, "tblFirst");
-            *self.confirmations.lock().unwrap().get_mut(id).unwrap() = true;
-            assert_eq!(fields, json!({"已确认":"是"}));
+            let mut confirmed = self.confirmations.lock().unwrap();
+            assert_eq!(fields.as_object().unwrap().len(), 1);
+            apply_patch(confirmed.get_mut(id).unwrap(), &fields);
             self.updates.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
 
+    fn apply_patch(row: &mut Row, fields: &serde_json::Value) {
+        if let Some(n) = fields["日常查询"].as_u64() {
+            row.daily_queries = n;
+        } else if let Some(n) = fields["数据已查询"].as_u64() {
+            row.data_queries = n;
+        } else if let Some(n) = fields["奖金已查询"].as_u64() {
+            row.bonus_queries = n;
+        } else if fields["数据确认"] == "是" {
+            row.data_confirmed = true;
+        } else if fields["奖金确认"] == "是" {
+            row.bonus_confirmed = true;
+        } else {
+            panic!("unexpected patch {fields}");
+        }
+    }
+
     #[tokio::test]
-    async fn query_and_confirm_are_idempotent_and_scoped() {
+    async fn queries_count_and_confirmations_are_idempotent_and_scoped() {
         let fake = Arc::new(Fake::default());
         let cache = Arc::new(BitableCache::default());
         let state = AppState::new(
@@ -298,53 +297,60 @@ mod tests {
             Some(StatusCode::FORBIDDEN)
         );
         assert_eq!(
-            post("query", " ").send(&service).await.status_code,
+            post("query_bonus", " ").send(&service).await.status_code,
             Some(StatusCode::BAD_REQUEST)
         );
         assert_eq!(
-            post("confirm", "SAMO").send(&service).await.status_code,
+            post("confirm_bonus", "SAMO")
+                .send(&service)
+                .await
+                .status_code,
             Some(StatusCode::BAD_REQUEST)
         );
-        for action in ["query", "query", "status", "confirm", "confirm", "query"] {
+        for (action, count, confirmed) in [
+            ("query_bonus", 1, false),
+            ("query_bonus", 2, false),
+            ("status", 2, false),
+            ("confirm_bonus", 2, true),
+            ("confirm_bonus", 2, true),
+            ("query_bonus", 3, true),
+        ] {
             let mut res = post(action, "SAMO").send(&service).await;
             let data = res.take_json::<serde_json::Value>().await.unwrap();
-            assert_eq!(data["data"]["queried"], true, "{data}");
-            assert_eq!(
-                data["data"]["confirmed"],
-                fake.updates.load(Ordering::SeqCst) > 0
-            );
+            assert_eq!(data["data"]["bonus_queries"], count);
+            assert_eq!(data["data"]["bonus_confirmed"], confirmed);
+            assert_eq!(data["data"]["data_confirmed"], false);
         }
         assert_eq!(fake.creates.load(Ordering::SeqCst), 1);
-        assert_eq!(fake.updates.load(Ordering::SeqCst), 1);
-        assert_eq!(fake.reads.load(Ordering::SeqCst), 4);
+        assert_eq!(fake.updates.load(Ordering::SeqCst), 3);
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 6);
         cache.invalidate_tables("base", &["tblFirst".into()]).await;
         post("status", "SAMO").send(&service).await;
-        assert_eq!(fake.reads.load(Ordering::SeqCst), 5);
         let other = TestClient::post(url.replace("tblFirst", "tblSecond"))
             .json(&json!({"action":"status","项目":"SAMO","期次":"67","UID":"00123"}))
             .send(&service)
             .await;
         assert_eq!(other.status_code, Some(StatusCode::BAD_REQUEST));
-        assert_eq!(fake.reads.load(Ordering::SeqCst), 5);
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 7);
         cache.invalidate_tables("base", &["tblSecond".into()]).await;
         post("status", "SAMO").send(&service).await;
-        assert_eq!(fake.reads.load(Ordering::SeqCst), 5);
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 7);
         let alternate =
             TestClient::post("http://localhost/public/bitable/second/status?table=tblAlternative")
                 .json(&json!({"action":"status","项目":"SAMO","期次":"67","UID":"00123"}))
                 .send(&service)
                 .await;
         assert_eq!(alternate.status_code, Some(StatusCode::OK));
-        assert_eq!(fake.reads.load(Ordering::SeqCst), 6);
-        for action in ["query", "confirm"] {
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 8);
+        for action in ["query_bonus", "confirm_data", "confirm_bonus"] {
             let other = TestClient::post(url.replace("tblFirst", "tblLog"))
                 .json(&json!({"action":action,"项目":"SAMO","期次":"67","UID":"00123"}))
                 .send(&service)
                 .await;
             assert_eq!(other.status_code, Some(StatusCode::BAD_REQUEST));
         }
-        assert_eq!(fake.reads.load(Ordering::SeqCst), 6);
-        assert_eq!(fake.updates.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 8);
+        assert_eq!(fake.updates.load(Ordering::SeqCst), 3);
         // Same Base, table, period and UID. A project must never inherit another row.
         for project in ["ROK", "Pgame", "其他项目"] {
             assert_eq!(
@@ -352,26 +358,78 @@ mod tests {
                 Some(StatusCode::BAD_REQUEST)
             );
             for (action, name, expected) in [
-                ("query", project, false),
+                ("query_bonus", project, false),
                 ("status", "SAMO", true),
                 ("status", project, false),
-                ("confirm", project, true),
+                ("confirm_bonus", project, true),
                 ("status", project, true),
             ] {
                 let mut res = post(action, name).send(&service).await;
                 let data = res.take_json::<serde_json::Value>().await.unwrap();
                 assert_eq!(
-                    data["data"]["confirmed"], expected,
+                    data["data"]["bonus_confirmed"], expected,
                     "{name} {action}: {data}"
                 );
             }
         }
         assert_eq!(fake.creates.load(Ordering::SeqCst), 4);
-        assert_eq!(fake.updates.load(Ordering::SeqCst), 4);
-        let forged = TestClient::post("http://localhost/public/bitable/base?table=tblFirst")
-            .json(&json!({"已确认":"是"}))
-            .send(&service)
-            .await;
-        assert_eq!(forged.status_code, Some(StatusCode::FORBIDDEN));
+        assert_eq!(fake.updates.load(Ordering::SeqCst), 6);
+        for (action, data_ok, bonus_ok) in [
+            ("query_data", false, false),
+            ("confirm_data", true, false),
+            ("confirm_data", true, false),
+            ("status", true, false),
+            ("query_bonus", true, false),
+            ("confirm_bonus", true, true),
+            ("status", true, true),
+        ] {
+            let mut res = post(action, "both").send(&service).await;
+            let body = res.take_json::<serde_json::Value>().await.unwrap();
+            assert_eq!(body["data"]["data_confirmed"], data_ok);
+            assert_eq!(body["data"]["bonus_confirmed"], bonus_ok);
+        }
+        assert_eq!(fake.creates.load(Ordering::SeqCst), 5);
+        assert_eq!(fake.updates.load(Ordering::SeqCst), 9);
+        let (a, b) = tokio::join!(
+            post("query_daily", "daily").send(&service),
+            post("query_daily", "daily").send(&service)
+        );
+        for response in [a, b] {
+            assert_eq!(response.status_code, Some(StatusCode::OK));
+        }
+        for action in ["confirm_data", "confirm_bonus"] {
+            assert_eq!(
+                post(action, "daily").send(&service).await.status_code,
+                Some(StatusCode::BAD_REQUEST)
+            );
+        }
+        for action in ["query_data", "query_data", "confirm_data", "status"] {
+            post(action, "daily").send(&service).await;
+        }
+        let mut status = post("status", "daily").send(&service).await;
+        let json = status.take_json::<serde_json::Value>().await.unwrap();
+        assert_eq!(json["data"]["daily_queries"], 2);
+        assert_eq!(json["data"]["data_queries"], 2);
+        assert_eq!(json["data"]["bonus_queries"], 0);
+        assert_eq!(json["data"]["data_confirmed"], true);
+        assert_eq!(json["data"]["bonus_confirmed"], false);
+        assert_eq!(
+            post("confirm", "both").send(&service).await.status_code,
+            Some(StatusCode::BAD_REQUEST)
+        );
+        for field in [
+            "已确认",
+            "数据确认",
+            "奖金确认",
+            "数据已查询",
+            "奖金已查询",
+            "日常查询",
+        ] {
+            let forged = TestClient::post("http://localhost/public/bitable/base?table=tblFirst")
+                .json(&json!({(field):"是"}))
+                .send(&service)
+                .await;
+            assert_eq!(forged.status_code, Some(StatusCode::FORBIDDEN));
+        }
     }
 }

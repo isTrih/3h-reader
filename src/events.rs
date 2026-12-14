@@ -221,9 +221,8 @@ mod tests {
                 std::time::Instant::now(),
                 crate::status::Row {
                     id: "rec1".into(),
-                    queried: true,
-                    confirmed: false,
-                    modified: None,
+                    daily_queries: 1,
+                    ..Default::default()
                 },
             ),
         );

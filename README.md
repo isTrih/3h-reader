@@ -132,9 +132,11 @@ cargo clippy --all-targets -- -D warnings
 
 ## 通用查询与确认
 
-浏览器免凭据调用 POST /public/bitable/{app_token}/status?table={table_id}。请求示例为 `{"action":"query","期次":"67","项目":"ROK","UID":"00123"}`。项目由调用方指定，是否提供确认入口由前端决定。缓存按多维表格、子表、项目、期次和 UID 隔离。query 会按期次、项目和 UID 建立或读取记录，status 仅读取已有状态，confirm 仅将原记录的已确认改为“是”。UID 使用字符串。重复匹配会拒绝写入。
+浏览器免凭据调用 POST /public/bitable/{app_token}/status?table={table_id}。请求示例为 `{"action":"query_daily","期次":"67","项目":"ROK","UID":"00123"}`。项目和展示时机由前端决定，UID 使用字符串。按多维表格、子表、项目、期次和 UID 匹配，重复匹配拒绝写入。
 
-前端传入多维表格标识 app_token 和子表标识 table_id。服务端检查 `PUBLIC_WRITE_APP_TOKENS` 白名单后，只读取「期次」「项目」「UID」「已查询」「已确认」五列，缺列时按文本类型补建。「项目」「已查询」「已确认」均兼容已有单选列，状态为真时读写「是」。其他列不参与校验，也不会被覆盖。通用匿名写入不能设置确认表中的状态。
+- query_daily、query_data、query_bonus 各自只把「日常查询」「数据已查询」「奖金已查询」的对应数字列加一。空值按零计算。仅手动查询成功时发送，不能自动重试。
+- status 仅读取已有状态。confirm_data 和 confirm_bonus 要求相应查询次数大于零，仅将「数据确认」或「奖金确认」改为“是”，重复确认不改动。响应 data 含 daily_queries、data_queries、bonus_queries、data_confirmed、bonus_confirmed 和 modified。
+- 首次使用旧表前，将「已查询」改为数字列「奖金已查询」（原“是”按 1 迁移），「已确认」改名为「奖金确认」。项目、两列确认支持文本或单选。除三列查询计数以外，缺列时默认建为文本。其他字段不参与校验。通用匿名新增不能写入这些状态。
 
 两个专用接口都需要飞书应用具有列出字段、缺列时新增字段及对应记录操作权限。请为确认表开通事件订阅权限。白名单内的任意子表都可能被请求补建这些固定列，建议使用独立的业务 Base。已有同名列类型不兼容时返回 HTTP 400 和列名，不自动转换或删除数据。建列中途失败时已建列保留，后续请求仅补剩余列。
 
