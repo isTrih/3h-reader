@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, bail};
-use std::collections::HashSet;
+use std::{collections::HashSet, net::IpAddr};
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {
+    pub trusted_proxy_ips: HashSet<IpAddr>,
     pub public_write_app_tokens: HashSet<String>,
     pub write_token: Option<String>,
     pub auth_token: String,
@@ -19,6 +20,14 @@ impl AppConfig {
         dotenvy::dotenv().ok();
 
         let config = Self {
+            trusted_proxy_ips: std::env::var("TRUSTED_PROXY_IPS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|ip| !ip.is_empty())
+                .map(|ip| ip.parse::<IpAddr>().map(|addr| addr.to_canonical()))
+                .collect::<Result<_, _>>()
+                .context("TRUSTED_PROXY_IPS 应为逗号分隔的代理 IP 地址")?,
             public_write_app_tokens: parse_public_apps(
                 &std::env::var("PUBLIC_WRITE_APP_TOKENS").unwrap_or_default(),
             )?,

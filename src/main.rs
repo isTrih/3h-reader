@@ -40,6 +40,7 @@ async fn main() -> Result<()> {
             cache.clone(),
             reader,
         )
+        .with_trusted_proxy_ips(config.trusted_proxy_ips)
         .with_write_token(config.write_token)
         .with_public_write_app_tokens(config.public_write_app_tokens),
     );

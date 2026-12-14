@@ -5,6 +5,7 @@ pub mod error;
 pub mod events;
 mod fields;
 pub mod lark;
+mod query_log;
 mod status;
 
 use std::{collections::HashSet, sync::Arc};
@@ -20,6 +21,7 @@ use error::ApiError;
 use lark::BitableReader;
 
 pub struct AppState {
+    trusted_proxy_ips: HashSet<std::net::IpAddr>,
     public_write_app_tokens: HashSet<String>,
     write_token: Option<String>,
     pub auth_token: String,
@@ -30,6 +32,11 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn with_trusted_proxy_ips(mut self, ips: HashSet<std::net::IpAddr>) -> Self {
+        self.trusted_proxy_ips = ips;
+        self
+    }
+
     pub fn with_public_write_app_tokens(mut self, tokens: HashSet<String>) -> Self {
         self.public_write_app_tokens = tokens;
         self
@@ -48,6 +55,7 @@ impl AppState {
         reader: Arc<dyn BitableReader>,
     ) -> Self {
         Self {
+            trusted_proxy_ips: HashSet::new(),
             write_token: None,
             public_write_app_tokens: HashSet::new(),
             auth_token,
@@ -201,6 +209,7 @@ async fn write_public_bitable(
 
 #[derive(PartialEq)]
 enum WriteScope {
+    QueryLog,
     Authenticated,
     Public,
 }
@@ -214,14 +223,26 @@ async fn insert_record(
     let state = depot
         .get_typed::<Arc<AppState>>()
         .map_err(|_| ApiError::internal("服务状态不可用"))?;
-    if scope == WriteScope::Public && !state.public_write_app_tokens.contains(&key.app_token) {
+    if scope != WriteScope::Authenticated && !state.public_write_app_tokens.contains(&key.app_token)
+    {
         return Err(ApiError::Forbidden);
     }
-    let fields = fields::expand(
-        req.parse_json()
-            .await
-            .map_err(|_| ApiError::BadRequest("请提交 JSON 对象".into()))?,
-    )?;
+    let fields = if scope == WriteScope::QueryLog {
+        query_log::fields(req, &state.trusted_proxy_ips).await?
+    } else {
+        fields::expand(
+            req.parse_json()
+                .await
+                .map_err(|_| ApiError::BadRequest("请提交 JSON 对象".into()))?,
+        )?
+    };
+    // Only the connection-aware route may supply a public query log's source IP.
+    if scope == WriteScope::Public
+        && fields.get("查询KEY").is_some()
+        && (fields.get("IP地址").is_some() || fields.get("IP归属地").is_some())
+    {
+        return Err(ApiError::Forbidden);
+    }
     // Anonymous inserts must not bypass the scoped confirmation transition.
     if scope == WriteScope::Public
         && (fields.get("已确认").is_some()
@@ -321,6 +342,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .hoop(cors)
         .hoop(affix_state::inject(state))
         .push(Router::with_path("health").get(health))
+        .push(
+            Router::with_path("public/bitable/{app_token}/query-log")
+                .options(preflight)
+                .post(query_log::handle),
+        )
         .push(
             Router::with_path("public/bitable/{app_token}/status")
                 .options(preflight)
